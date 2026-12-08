@@ -2,9 +2,12 @@ package com.byeolnaerim.prp.webtransport.kwik;
 
 import com.byeolnaerim.prp.webtransport.WebTransportHandler;
 import com.byeolnaerim.prp.webtransport.WebTransportSession;
+import java.io.BufferedInputStream;
+import java.io.FilterInputStream;
 import java.io.InputStream;
 import java.io.IOException;
-import java.io.OutputStream;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -145,6 +148,7 @@ final class KwikWebTransportSession implements WebTransportSession {
     }
 
     void monitorConnectStream() {
+        boolean malformedClose = false;
         try {
             // Flupke 0.9.4 sign-extends HttpStream payload bytes in its single-byte read.
             // Capsule varints can start with 0x80..0xff; only an actual EOF ends CONNECT.
@@ -153,6 +157,10 @@ final class KwikWebTransportSession implements WebTransportSession {
                 KwikWebTransportProtocol.VarInt type;
                 try { type = KwikWebTransportProtocol.readVarInt(input); }
                 catch (java.io.EOFException end) { break; }
+                if (type.value() == KwikWebTransportProtocol.WT_CLOSE_SESSION) {
+                    malformedClose = !readCloseCapsule(input);
+                    break;
+                }
                 KwikWebTransportProtocol.VarInt length = KwikWebTransportProtocol.readVarInt(input);
                 if (length.value() > MAX_CAPSULE_BYTES || length.value() > Integer.MAX_VALUE) throw new IllegalStateException("WebTransport CONNECT capsule is too large.");
                 byte[] payload = input.readNBytes((int) length.value());
@@ -161,37 +169,50 @@ final class KwikWebTransportSession implements WebTransportSession {
             }
         } catch (Throwable ignored) {
         } finally {
-            close();
+            close(true, malformedClose);
         }
     }
 
-
-    static InputStream unsigned(InputStream source) {
-        return new java.io.FilterInputStream(source) {
-            private final byte[] one = new byte[1];
-            @Override public int read() throws IOException {
-                int count;
-                do { count = in.read(one, 0, 1); } while (count == 0);
-                return count < 0 ? -1 : Byte.toUnsignedInt(one[0]);
-            }
-        };
+    private static boolean readCloseCapsule(InputStream input) {
+        try {
+            long length = KwikWebTransportProtocol.readVarInt(input).value();
+            if (length < Integer.BYTES || length > Integer.BYTES + 1024) return false;
+            byte[] payload = input.readNBytes((int) length);
+            if (payload.length != length) return false;
+            StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(payload, Integer.BYTES, payload.length - Integer.BYTES));
+            return input.available() == 0;
+        } catch (IOException invalid) {
+            return false;
+        }
     }
 
-    @Override public void close() { close(true); }
-    void abortBeforeEstablished() { close(false, false); }
-    private void close(boolean notifyRegistry) { close(notifyRegistry, true); }
+    static InputStream unsigned(InputStream source) {
+        // Read unsigned bytes through Flupke's bulk API. Its available() may block waiting
+        // for another HTTP/3 DATA frame, so only expose bytes we have already received.
+        return new BufferedInputStream(new FilterInputStream(source) {
+            @Override public int available() { return 0; }
+        });
+    }
 
-    private void close(boolean notifyRegistry, boolean notifyHandler) {
+    @Override public void close() { close(true, false); }
+    void abortBeforeEstablished() { close(false, false); }
+
+    private void close(boolean notify, boolean malformedConnect) {
         if (!open.compareAndSet(true, false)) return;
         datagramHandlers.clear();
         for (KwikWebTransportStream stream : streams.values()) stream.terminateWithSessionGone();
         streams.clear();
         bidiStreams.set(0);
         uniStreams.set(0);
-        try { OutputStream output = connectStream.getOutputStream(); output.close(); } catch (Throwable ignored) { }
-        try { connectStream.abortReading(KwikWebTransportProtocol.WT_SESSION_GONE); } catch (Throwable ignored) { }
-        if (notifyRegistry) try { removeCallback.run(); } catch (Throwable ignored) { }
-        if (notifyHandler && closedCallbackSent.compareAndSet(false, true)) {
+        try {
+            if (malformedConnect) connectStream.resetStream(KwikWebTransportProtocol.H3_MESSAGE_ERROR);
+            else connectStream.getOutputStream().close();
+        } catch (Throwable ignored) { }
+        try {
+            connectStream.abortReading(malformedConnect ? KwikWebTransportProtocol.H3_MESSAGE_ERROR : KwikWebTransportProtocol.WT_SESSION_GONE);
+        } catch (Throwable ignored) { }
+        if (notify) try { removeCallback.run(); } catch (Throwable ignored) { }
+        if (notify && closedCallbackSent.compareAndSet(false, true)) {
             try { handler.onSessionClosed(this); } catch (Throwable ignored) { }
         }
     }

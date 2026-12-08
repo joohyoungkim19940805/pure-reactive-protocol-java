@@ -20,6 +20,8 @@ final class KwikWebTransportProtocol {
 
     static final long H3_FRAME_ERROR = 0x0106L;
     static final long H3_ID_ERROR = 0x0108L;
+    static final long H3_MESSAGE_ERROR = 0x010eL;
+    static final long WT_CLOSE_SESSION = 0x2843L;
 
     static final long WT_BUFFERED_STREAM_REJECTED = 0x3994bd84L;
     static final long WT_SESSION_GONE = 0x170d7b68L;

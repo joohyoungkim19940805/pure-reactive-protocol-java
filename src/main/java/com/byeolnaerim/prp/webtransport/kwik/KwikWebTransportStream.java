@@ -116,8 +116,9 @@ final class KwikWebTransportStream implements WebTransportStream {
 
     @Override
     public void reset(long errorCode) {
-        if (!terminal.compareAndSet(false, true)) return;
+        if (terminal.get()) return;
         long wireError = KwikWebTransportProtocol.toHttp3Error(errorCode);
+        if (!terminal.compareAndSet(false, true)) return;
         try {
             stream.abortReading(wireError);
         } catch (Throwable ignored) {
