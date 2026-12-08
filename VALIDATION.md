@@ -1,6 +1,6 @@
-# Java alpha5: official Kwik 0.12.1 with a PRP datagram adapter — 2026-11-02
+# PRP Java SDK validation
 
-## Kwik 0.12.5 carrier
+## 2026-12-08 · Kwik 0.12.5 carrier
 
 The SDK declares the official Kwik 0.12.5 artifact and keeps Flupke at 0.9.4.
 The zero-length peer CID datagram adapter is still required on this version. The
@@ -8,10 +8,14 @@ regression suite covers the original API, the adapter and the nonzero CID path.
 Local stream close drains admitted writes in order. Reset settles both running
 and queued writes. A negotiated reliable reset uses RESET_STREAM_AT and reports
 transport errors through onError. A peer without that transport parameter uses
-RESET_STREAM. The older version numbers below describe earlier runs.
+RESET_STREAM. All 71 regressions passed on JDK 21 and JDK 25. The executable
+interop lab contains the same Java SDK, one Kwik 0.12.5 JAR and Flupke 0.9.4.
+See the [lab verification](https://github.com/joohyoungkim19940805/prp-lab/blob/master/VALIDATION.md)
+and [session and carrier benchmarks](https://github.com/joohyoungkim19940805/prp-lab/blob/master/BENCHMARKS.md).
 
+# Historical validation · Official Kwik 0.12.1 with a PRP datagram adapter · 2026-11-02
 
-The current candidate is `com.byeolnaerim:pure-reactive-protocol:0.0.1-alpha5`.
+The candidate tested at that time was `com.byeolnaerim:pure-reactive-protocol:0.0.1-alpha5`.
 It depends directly on the unchanged official `tech.kwik:kwik:0.12.1` artifact.
 The separate compatibility module, replacement Kwik distribution, source patch,
 checksummed rebuild recipe and companion publication requirement have been
