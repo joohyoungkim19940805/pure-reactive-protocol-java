@@ -15,6 +15,7 @@ import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
+import tech.kwik.core.QuicConnection;
 import tech.kwik.core.log.NullLogger;
 import tech.kwik.core.server.ServerConnectionConfig;
 import tech.kwik.core.server.ServerConnector;
@@ -115,6 +116,8 @@ public final class KwikWebTransportServer implements WebTransportServer {
 
             // Supply the Logger required by the Kwik server connector.
             createdConnector = ServerConnector.builder()
+                // Kwik can select v2 during a v1 handshake. The connector must accept subsequent v2 packets.
+                .withSupportedVersion(QuicConnection.QuicVersion.V2)
                 .withSocket(createdSocket)
                 .withKeyStore(keyStore, certificateAlias, privateKeyPassword)
                 .withConfiguration(connectionConfig)
@@ -288,7 +291,7 @@ public final class KwikWebTransportServer implements WebTransportServer {
             if (count != 1) {
                 throw new IllegalArgumentException(
                     "The bundled WebTransport implementation currently supports one session per HTTP/3 connection. "
-                        + "Multiple pooled sessions require draft-16 session-level WT flow-control capsules."
+                        + "Multiple pooled sessions require session-level WT flow-control capsules."
                 );
             }
             maxSessionsPerConnection = count;

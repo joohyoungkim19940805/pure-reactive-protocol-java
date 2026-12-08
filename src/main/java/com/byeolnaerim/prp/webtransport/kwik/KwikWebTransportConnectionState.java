@@ -86,7 +86,7 @@ final class KwikWebTransportConnectionState implements Http3ServerExtension, Aut
         String path = normalizePath(pathAndQuery);
         WebTransportHandler handler = routes.get(path);
         if (handler == null) {
-            // WebTransport draft-16 recommends 405 for a resource that does not support WebTransport.
+            // WebTransport over HTTP/3 recommends 405 for a resource that does not support WebTransport.
             statusCallback.accept(405);
             return;
         }
@@ -218,8 +218,7 @@ final class KwikWebTransportConnectionState implements Http3ServerExtension, Aut
         if (datagram != 1L) return false;
 
         if (KwikWebTransportProtocol.CURRENT_PROTOCOL.equals(protocol)) {
-            long webTransport = connection.getPeerSettingsParameter(KwikWebTransportProtocol.SETTINGS_WT_ENABLED).orElse(0L);
-            return webTransport == 1L && connection.peerSupportsRequiredTransportParameters();
+            return connection.peerAdvertisedModernWebTransport() && connection.peerSupportsRequiredTransportParameters();
         }
 
         long draft07 = connection

@@ -10,11 +10,12 @@ final class KwikWebTransportProtocol {
     static final String LEGACY_DRAFT07_PROTOCOL = "webtransport";
 
     static final long SETTINGS_H3_DATAGRAM = 0x33L;
-    static final long SETTINGS_WT_ENABLED = 0x2c7cf000L;
+    static final long SETTINGS_WT_ENABLED = 0x20b8933bL;
+    static final long SETTINGS_WT_ENABLED_DRAFT16 = 0x2c7cf000L;
     static final long SETTINGS_WEBTRANSPORT_MAX_SESSIONS_DRAFT07 = 0xc671706aL;
     static final long SETTINGS_ENABLE_WEBTRANSPORT_DRAFT02 = 0x2b603742L;
 
-    // draft-ietf-webtrans-http3-16, draft-ietf-webtrans-http3-07, and draft-ietf-webtrans-http3-02
+    // draft-ietf-webtrans-http3-17, draft-ietf-webtrans-http3-16, draft-ietf-webtrans-http3-07, and draft-ietf-webtrans-http3-02
     static final long BIDIRECTIONAL_STREAM_SIGNAL = 0x41L;
     static final long UNIDIRECTIONAL_STREAM_TYPE = 0x54L;
 

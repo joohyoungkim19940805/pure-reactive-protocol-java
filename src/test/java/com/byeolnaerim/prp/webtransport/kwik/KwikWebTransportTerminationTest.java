@@ -10,6 +10,7 @@ import java.io.PipedOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -92,6 +93,36 @@ class KwikWebTransportTerminationTest {
             session.close();
             verify(removed).run();
             verify(handler).onSessionClosed(session);
+        }
+    }
+
+    @Test
+    void closeDuringRegistrationRejectsTheIncomingStreamInBothDirections() throws Exception {
+        for (boolean bidirectional : new boolean[] {true, false}) {
+            try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+                var session = session(InputStream.nullInputStream(), executor);
+                var quic = mock(QuicStream.class);
+                var entered = new CountDownLatch(1);
+                var resume = new CountDownLatch(1);
+                when(quic.getStreamId()).thenAnswer(call -> {
+                    entered.countDown();
+                    assertTrue(resume.await(3, TimeUnit.SECONDS));
+                    return bidirectional ? 4 : 2;
+                });
+                var registration = executor.submit(() -> session.accept(
+                    new KwikIncomingWebTransportStream(0, quic, InputStream.nullInputStream(), bidirectional)));
+                try {
+                    assertTrue(entered.await(3, TimeUnit.SECONDS));
+                    session.close();
+                } finally {
+                    resume.countDown();
+                }
+                registration.get(3, TimeUnit.SECONDS);
+                verify(quic).abortReading(toHttp3Error(1));
+                verify(quic, times(bidirectional ? 1 : 0)).resetStream(toHttp3Error(1));
+                verify(handler, never()).onIncomingStream(any(), any());
+                verify(handler).onSessionClosed(session);
+            }
         }
     }
 

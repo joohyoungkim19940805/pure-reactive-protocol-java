@@ -6,14 +6,37 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.EOFException;
 import java.io.FilterInputStream;
 import java.io.InputStream;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.Executors;
 import org.junit.jupiter.api.Test;
 
 class KwikWebTransportProtocolTest {
+    @Test
+    void advertisesAndRecognizesBothModernDraftSettings() {
+        try (var executor = Executors.newVirtualThreadPerTaskExecutor();
+             var extensions = new KwikWebTransportExtensionFactory(Map.of(), Set.of(), executor, 1, 1, 1, 1)) {
+            var advertised = extensions.getExtensionSettings();
+            for (long draft : new long[] {0x20b8933bL, 0x2c7cf000L}) {
+                assertEquals(1L, advertised.get(draft));
+                var connection = mock(KwikHttp3ServerConnection.class);
+                when(connection.peerAdvertisedModernWebTransport()).thenCallRealMethod();
+                assertFalse(connection.peerAdvertisedModernWebTransport());
+                when(connection.getPeerSettingsParameter(draft)).thenReturn(Optional.of(1L));
+                assertTrue(connection.peerAdvertisedModernWebTransport());
+            }
+        }
+    }
+
     @Test
     void unknownAndGreaseFramesAreSkippedWithoutChangingKnownFrameBytes() throws Exception {
         byte[] known = frames(frame(1, new byte[] { (byte) 0x80, (byte) 0xff }),

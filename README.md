@@ -41,6 +41,10 @@ named-module deployment is not supported by these classpath checks, and denied
 access fails explicitly. Prefer an upstream
 release that fixes the zero-CID lookup and remove the helper after validation.
 
+The server advertises the HTTP/3 WebTransport settings for draft-17 and draft-16
+alongside the legacy browser settings. Its QUIC connector accepts both v1 and v2,
+including a switch to v2 during the handshake. Each connection supports one session.
+
 The WebTransport adapter also handles unknown HTTP/3/GREASE frames according to
 RFC 9114 and corrects Flupke 0.9.4's signed single-byte CONNECT capsule reads.
 Known and forbidden frame types remain visible to the existing validator;

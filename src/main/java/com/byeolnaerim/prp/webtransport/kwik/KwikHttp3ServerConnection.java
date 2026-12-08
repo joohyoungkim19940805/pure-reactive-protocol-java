@@ -149,12 +149,17 @@ final class KwikHttp3ServerConnection extends Http3ServerConnectionImpl {
         closeConnection(KwikWebTransportProtocol.WT_REQUIREMENTS_NOT_MET, "WebTransport requirements not met");
     }
 
+    boolean peerAdvertisedModernWebTransport() {
+        return getPeerSettingsParameter(KwikWebTransportProtocol.SETTINGS_WT_ENABLED).orElse(0L) == 1L
+            || getPeerSettingsParameter(KwikWebTransportProtocol.SETTINGS_WT_ENABLED_DRAFT16).orElse(0L) == 1L;
+    }
+
     private boolean peerNegotiatedSupportedWebTransport() {
         if (getPeerSettingsParameter(KwikWebTransportProtocol.SETTINGS_H3_DATAGRAM).orElse(0L) != 1L) {
             return false;
         }
 
-        if (getPeerSettingsParameter(KwikWebTransportProtocol.SETTINGS_WT_ENABLED).orElse(0L) == 1L) {
+        if (peerAdvertisedModernWebTransport()) {
             return peerSupportsRequiredTransportParameters();
         }
 

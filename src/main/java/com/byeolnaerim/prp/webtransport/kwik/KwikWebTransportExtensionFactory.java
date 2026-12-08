@@ -77,10 +77,9 @@ final class KwikWebTransportExtensionFactory implements Http3ServerExtensionFact
 
     @Override
     public Map<Long, Long> getExtensionSettings() {
-        // Keep current draft-16 and advertise the legacy variants still used by browsers.
-        // Chromium currently enables draft-02 by default; draft-07 remains feature-gated.
         return Map.of(
             KwikWebTransportProtocol.SETTINGS_WT_ENABLED, 1L,
+            KwikWebTransportProtocol.SETTINGS_WT_ENABLED_DRAFT16, 1L,
             KwikWebTransportProtocol.SETTINGS_WEBTRANSPORT_MAX_SESSIONS_DRAFT07, (long) maxSessions,
             KwikWebTransportProtocol.SETTINGS_ENABLE_WEBTRANSPORT_DRAFT02, 1L,
             KwikWebTransportProtocol.SETTINGS_H3_DATAGRAM, 1L

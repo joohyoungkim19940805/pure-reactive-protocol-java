@@ -50,8 +50,8 @@ public interface WebTransportServer extends AutoCloseable {
         Builder maxStreamBufferBytes(long bytes);
 
         /**
-         * Maximum sessions accepted on one HTTP/3 connection. The bundled stream-only implementation
-         * currently requires 1 because draft-16 requires session-level WebTransport flow control for pooling.
+         * Maximum sessions accepted on one HTTP/3 connection. The bundled implementation accepts
+         * one session per connection. Pooling requires session-level WebTransport flow control.
          */
         Builder maxSessionsPerConnection(int count);
 

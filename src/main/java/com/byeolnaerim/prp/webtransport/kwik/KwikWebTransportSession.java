@@ -8,17 +8,17 @@ import java.io.InputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import tech.kwik.flupke.HttpStream;
 
@@ -37,10 +37,10 @@ final class KwikWebTransportSession implements WebTransportSession {
     private final int maxBidiStreams;
     private final int maxUniStreams;
     private final Runnable removeCallback;
-    private final Map<Long, KwikWebTransportStream> streams = new ConcurrentHashMap<>();
+    private final Object streamLock = new Object();
+    private final Map<Long, KwikWebTransportStream> bidiStreams = new HashMap<>();
+    private final Map<Long, KwikWebTransportStream> uniStreams = new HashMap<>();
     private final CopyOnWriteArrayList<Consumer<byte[]>> datagramHandlers = new CopyOnWriteArrayList<>();
-    private final AtomicInteger bidiStreams = new AtomicInteger();
-    private final AtomicInteger uniStreams = new AtomicInteger();
     private final AtomicBoolean open = new AtomicBoolean(true);
     private final AtomicBoolean closedCallbackSent = new AtomicBoolean();
 
@@ -118,25 +118,23 @@ final class KwikWebTransportSession implements WebTransportSession {
     }
 
     void accept(KwikIncomingWebTransportStream incoming) {
-        if (!open.get()) { reject(incoming); return; }
-        AtomicInteger counter = incoming.bidirectional() ? bidiStreams : uniStreams;
+        long id = incoming.quicStream().getStreamId();
+        Map<Long, KwikWebTransportStream> streams = incoming.bidirectional() ? bidiStreams : uniStreams;
         int limit = incoming.bidirectional() ? maxBidiStreams : maxUniStreams;
-        if (counter.incrementAndGet() > limit) {
-            counter.decrementAndGet();
+        KwikWebTransportStream stream;
+        synchronized (streamLock) {
+            if (open.get() && streams.size() < limit && !streams.containsKey(id)) {
+                stream = new KwikWebTransportStream(incoming.quicStream(), incoming.input(), incoming.bidirectional(), executor,
+                    () -> { synchronized (streamLock) { streams.remove(id); } });
+                streams.put(id, stream);
+            } else {
+                stream = null;
+            }
+        }
+        if (stream == null) {
             reject(incoming);
             return;
         }
-
-        final KwikWebTransportStream[] holder = new KwikWebTransportStream[1];
-        KwikWebTransportStream stream = new KwikWebTransportStream(
-            incoming.quicStream(), incoming.input(), incoming.bidirectional(), executor,
-            () -> {
-                KwikWebTransportStream value = holder[0];
-                if (value != null && streams.remove(value.streamId(), value)) counter.decrementAndGet();
-            }
-        );
-        holder[0] = stream;
-        streams.put(stream.streamId(), stream);
         executor.execute(() -> {
             try {
                 if (open.get()) handler.onIncomingStream(this, stream);
@@ -198,12 +196,16 @@ final class KwikWebTransportSession implements WebTransportSession {
     void abortBeforeEstablished() { close(false, false); }
 
     private void close(boolean notify, boolean malformedConnect) {
-        if (!open.compareAndSet(true, false)) return;
+        List<KwikWebTransportStream> active;
+        synchronized (streamLock) {
+            if (!open.compareAndSet(true, false)) return;
+            active = new ArrayList<>(bidiStreams.values());
+            active.addAll(uniStreams.values());
+            bidiStreams.clear();
+            uniStreams.clear();
+        }
         datagramHandlers.clear();
-        for (KwikWebTransportStream stream : streams.values()) stream.terminateWithSessionGone();
-        streams.clear();
-        bidiStreams.set(0);
-        uniStreams.set(0);
+        for (KwikWebTransportStream stream : active) stream.terminateWithSessionGone();
         try {
             if (malformedConnect) connectStream.resetStream(KwikWebTransportProtocol.H3_MESSAGE_ERROR);
             else connectStream.getOutputStream().close();

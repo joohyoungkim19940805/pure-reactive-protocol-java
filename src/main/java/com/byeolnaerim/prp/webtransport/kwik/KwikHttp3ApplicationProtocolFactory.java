@@ -8,7 +8,7 @@ import tech.kwik.core.server.ApplicationProtocolConnectionFactory;
 import tech.kwik.flupke.server.Http3ServerExtensionFactory;
 import tech.kwik.flupke.server.HttpRequestHandler;
 
-/** Creates HTTP/3 connections with the transport extensions required by WebTransport draft-16. */
+/** Creates HTTP/3 connections with the transport extensions required by WebTransport over HTTP/3. */
 final class KwikHttp3ApplicationProtocolFactory implements ApplicationProtocolConnectionFactory {
     static final String HTTP3_ALPN = "h3";
 
