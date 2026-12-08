@@ -122,6 +122,7 @@ final class KwikWebTransportConnectionState implements Http3ServerExtension, Aut
             executor,
             maxBidiPerSession,
             maxUniPerSession,
+            connection.peerSupportsRequiredTransportParameters(),
             () -> removeSession(sessionId)
         );
 

@@ -10,7 +10,7 @@ import tech.kwik.core.frame.DatagramFrame;
 import tech.kwik.core.impl.QuicConnectionImpl;
 import tech.kwik.core.send.SenderImpl;
 
-/** Keeps Kwik 0.12.1's valid zero-CID path out of its broken header-length lookup. */
+/** Keeps Kwik 0.12.5's valid zero-CID path out of its broken header-length lookup. */
 final class KwikDatagramAccess {
     private static final int ZERO_CID_PACKET_OVERHEAD = 1 + 4 + 16; // flags, packet number, AEAD tag
 
@@ -70,7 +70,7 @@ final class KwikDatagramAccess {
     }
 
     private static IllegalStateException unavailable(Throwable cause) {
-        return new IllegalStateException("Kwik 0.12.1 zero-CID datagrams require access to its protected "
+        return new IllegalStateException("Kwik 0.12.5 zero-CID datagrams require access to its protected "
             + "datagram-limit and sender methods; use a supported classpath deployment or a corrected upstream Kwik release", cause);
     }
 

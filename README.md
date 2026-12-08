@@ -14,14 +14,14 @@ extension and [validation](VALIDATION.md) for tested behavior and limitations.
 
 The next release coordinate is
 `com.byeolnaerim:pure-reactive-protocol:0.0.1-alpha5`. Its WebTransport carrier
-uses the official `tech.kwik:kwik:0.12.1` and `tech.kwik:flupke:0.9.4`
+uses the official `tech.kwik:kwik:0.12.5` and `tech.kwik:flupke:0.9.4`
 dependencies. Flupke's older transitive Kwik dependency is excluded so the normal
 consumer graph contains one official Kwik implementation. There is no separate
 compatibility artifact to build or publish, and the PRP JAR contains no replacement
-upstream Kwik classes. The sender-scheduling correction is already included in
+upstream Kwik classes. The sender-scheduling correction is already included since
 upstream Kwik 0.12.1.
 
-Unmodified Kwik 0.12.1 dereferences a null peer connection-ID registry while
+Unmodified Kwik 0.12.5 dereferences a null peer connection-ID registry while
 calculating datagram capacity for a valid zero-length peer CID. The private
 `KwikDatagramAccess` helper handles that case at the PRP WebTransport adapter
 boundary. It reads the negotiated datagram-frame limit and original sender,
@@ -70,7 +70,7 @@ not publish artifacts. `0.0.1-alpha4` is already released and must not be
 overwritten. Publish only the signed
 `com.byeolnaerim:pure-reactive-protocol:0.0.1-alpha5` artifact with its sources and
 metadata; no companion compatibility publication is required. Verify the generated
-POM and Gradle module metadata resolve the official Kwik 0.12.1 dependency without
+POM and Gradle module metadata resolve the official Kwik 0.12.5 dependency without
 a compatibility artifact or replacement classes. The existing Maven publishing
 plugin configures Maven Central and signing; publication requires a separate
 release invocation.

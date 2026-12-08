@@ -9,6 +9,7 @@ import java.io.PipedInputStream;
 import java.io.PipedOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -29,7 +30,7 @@ class KwikWebTransportTerminationTest {
         Runnable removed = mock(Runnable.class);
         Runnable closed = mock(Runnable.class);
         try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
-            var stream = new KwikWebTransportStream(quic, InputStream.nullInputStream(), true, executor, removed);
+            var stream = new KwikWebTransportStream(quic, InputStream.nullInputStream(), true, true, executor, removed);
             stream.onClose(closed);
             assertThrows(IllegalArgumentException.class, () -> stream.reset(-1));
             assertThrows(IllegalArgumentException.class, () -> stream.reset(0x1_0000_0000L));
@@ -44,6 +45,83 @@ class KwikWebTransportTerminationTest {
         }
     }
 
+    @Test
+    void gracefulCloseFlushesPreviouslyAdmittedWritesInOrder() throws Exception {
+        var quic = mock(QuicStream.class);
+        var output = spy(new ByteArrayOutputStream());
+        when(quic.getOutputStream()).thenReturn(output);
+        var executor = mock(ExecutorService.class);
+        var task = new AtomicReference<Runnable>();
+        doAnswer(call -> { task.set(call.getArgument(0)); return null; }).when(executor).execute(any());
+        Runnable removed = mock(Runnable.class);
+        var stream = new KwikWebTransportStream(quic, InputStream.nullInputStream(), true, true, executor, removed);
+        var first = stream.write(new byte[]{1});
+        var second = stream.write(new byte[]{2});
+        stream.close();
+        assertTrue(stream.write(new byte[]{3}).isCompletedExceptionally());
+        verify(output, never()).close();
+        task.get().run();
+        first.join();
+        second.join();
+        assertArrayEquals(new byte[]{1, 2}, output.toByteArray());
+        verify(output).close();
+        verify(removed).run();
+    }
+
+    @Test
+    void resetSettlesRunningAndQueuedWritesEvenDuringGracefulDrain() throws Exception {
+        var quic = mock(QuicStream.class);
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var calls = new ByteArrayOutputStream();
+        when(quic.getOutputStream()).thenReturn(new OutputStream() {
+            @Override public void write(int value) throws java.io.IOException {
+                calls.write(value);
+                entered.countDown();
+                try {
+                    if (!release.await(3, TimeUnit.SECONDS)) throw new java.io.IOException("test write timed out");
+                } catch (InterruptedException e) { throw new java.io.IOException(e); }
+            }
+        });
+        Runnable removed = mock(Runnable.class);
+        try (var executor = Executors.newSingleThreadExecutor()) {
+            var stream = new KwikWebTransportStream(quic, InputStream.nullInputStream(), true, true, executor, removed);
+            var running = stream.write(new byte[]{1});
+            try {
+                assertTrue(entered.await(3, TimeUnit.SECONDS));
+                var queued = stream.write(new byte[]{2});
+                stream.close();
+                stream.reset(7);
+                assertTrue(running.isCompletedExceptionally());
+                assertTrue(queued.isCompletedExceptionally());
+            } finally { release.countDown(); }
+            executor.submit(() -> {}).get(3, TimeUnit.SECONDS);
+            assertArrayEquals(new byte[]{1}, calls.toByteArray());
+            verify(quic).resetStreamAt(toHttp3Error(7), 0);
+            verify(removed).run();
+        }
+    }
+
+    @Test
+    void usesLegacyResetOnlyWithoutNegotiatedReliableReset() {
+        var quic = mock(QuicStream.class);
+        try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            var legacy = new KwikWebTransportStream(quic, InputStream.nullInputStream(), true, false, executor, () -> {});
+            legacy.reset(4);
+            verify(quic).resetStream(toHttp3Error(4));
+            verify(quic, never()).resetStreamAt(anyLong(), anyLong());
+
+            var modern = new KwikWebTransportStream(quic, InputStream.nullInputStream(), true, true, executor, () -> {});
+            var failure = new IllegalStateException("negotiated reset failed");
+            doThrow(failure).when(quic).resetStreamAt(toHttp3Error(5), 0);
+            var observed = new AtomicReference<Throwable>();
+            modern.onError(observed::set);
+            modern.reset(5);
+            assertSame(failure, observed.get());
+            verify(quic, never()).resetStream(toHttp3Error(5));
+        }
+    }
+
     private final WebTransportHandler handler = mock(WebTransportHandler.class);
     private final HttpStream connect = mock(HttpStream.class);
     private final KwikHttp3ServerConnection connection = mock(KwikHttp3ServerConnection.class);
@@ -52,7 +130,7 @@ class KwikWebTransportTerminationTest {
     private KwikWebTransportSession session(InputStream input, ExecutorService executor) {
         when(connect.getInputStream()).thenReturn(input);
         when(connect.getOutputStream()).thenReturn(OutputStream.nullOutputStream());
-        return new KwikWebTransportSession(0, "/", "", "", Map.of(), handler, connect, connection, executor, 1, 1, removed);
+        return new KwikWebTransportSession(0, "/", "", "", Map.of(), handler, connect, connection, executor, 1, 1, true, removed);
     }
 
     private static byte[] capsule(byte[] payload) throws Exception {

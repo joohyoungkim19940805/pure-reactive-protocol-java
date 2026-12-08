@@ -36,6 +36,7 @@ final class KwikWebTransportSession implements WebTransportSession {
     private final ExecutorService executor;
     private final int maxBidiStreams;
     private final int maxUniStreams;
+    private final boolean reliableReset;
     private final Runnable removeCallback;
     private final Object streamLock = new Object();
     private final Map<Long, KwikWebTransportStream> bidiStreams = new HashMap<>();
@@ -56,6 +57,7 @@ final class KwikWebTransportSession implements WebTransportSession {
         ExecutorService executor,
         int maxBidiStreams,
         int maxUniStreams,
+        boolean reliableReset,
         Runnable removeCallback
     ) {
         this.sessionId = sessionId;
@@ -69,6 +71,7 @@ final class KwikWebTransportSession implements WebTransportSession {
         this.executor = Objects.requireNonNull(executor, "executor");
         this.maxBidiStreams = maxBidiStreams;
         this.maxUniStreams = maxUniStreams;
+        this.reliableReset = reliableReset;
         this.removeCallback = removeCallback;
     }
 
@@ -124,7 +127,7 @@ final class KwikWebTransportSession implements WebTransportSession {
         KwikWebTransportStream stream;
         synchronized (streamLock) {
             if (open.get() && streams.size() < limit && !streams.containsKey(id)) {
-                stream = new KwikWebTransportStream(incoming.quicStream(), incoming.input(), incoming.bidirectional(), executor,
+                stream = new KwikWebTransportStream(incoming.quicStream(), incoming.input(), incoming.bidirectional(), reliableReset, executor,
                     () -> { synchronized (streamLock) { streams.remove(id); } });
                 streams.put(id, stream);
             } else {
