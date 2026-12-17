@@ -1,6 +1,7 @@
 package com.byeolnaerim.prp.core;
 
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -12,7 +13,8 @@ public final class CapabilitySet implements Iterable<NegotiatedCapability> {
     public CapabilitySet(Collection<NegotiatedCapability> values) {
         Map<String, NegotiatedCapability> map = new LinkedHashMap<>();
         for (NegotiatedCapability value : values) map.put(value.id(), value);
-        this.values = Map.copyOf(map);
+        // WELCOME must reproduce the same capability order on a different JVM.
+        this.values = Collections.unmodifiableMap(map);
     }
 
     public boolean has(String id) { return values.containsKey(id); }
