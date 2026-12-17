@@ -1,5 +1,16 @@
 # PRP Java SDK validation
 
+## 2026-12-17 · Vendored Kwik 0.12.5
+
+The current carrier lives in this repository. Earlier entries refer to the
+builds on those dates. The reflective datagram adapter has been removed.
+Run `./gradlew build generatePomFileForMavenPublication generateMetadataFileForMavenPublication`
+on JDK 21 or later. Tests exercise the direct datagram limits and sender,
+3,000 timer owners, per-owner ordering, and independent idle cancellation.
+See [relinking instructions](third-party/kwik/NOTICE) for the replacement path
+and [prp-lab](https://github.com/joohyoungkim19940805/prp-lab) for the
+Chrome comparison with the original carrier and durable recovery tests.
+
 ## 2026-12-08 · Kwik 0.12.5 carrier
 
 The SDK declares the official Kwik 0.12.5 artifact and keeps Flupke at 0.9.4.

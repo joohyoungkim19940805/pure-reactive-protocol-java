@@ -7,15 +7,58 @@ plugins {
 group = 'com.byeolnaerim'
 version = '0.0.1-alpha5'
 
-jar {
-    archiveBaseName = 'pure-reactive-protocol'
-}
-
 java {
     sourceCompatibility = JavaVersion.VERSION_21
     targetCompatibility = JavaVersion.VERSION_21
     withSourcesJar()
     // withJavadocJar()
+}
+
+sourceSets {
+    main {
+        java.srcDir 'third-party/kwik/src/main/java'
+        resources.srcDir 'third-party/kwik/src/main/resources'
+    }
+}
+
+// One publication. Include the uncombined library and editable sources so even
+// a downstream recipient of only the binary can rebuild and replace Kwik.
+def kwikJar = tasks.register('kwikJar', Jar) {
+    archiveFileName = 'kwik-0.12.5-prp.jar'
+    destinationDirectory = layout.buildDirectory.dir('relink')
+    from(sourceSets.main.output) { include 'tech/kwik/**' }
+    from('third-party/kwik') {
+        include 'NOTICE', 'GPL-3.txt', 'LGPL-3.txt'
+        into 'META-INF/kwik'
+    }
+}
+
+def relinkSources = tasks.register('relinkSources', Zip) {
+    archiveFileName = 'sources.zip'
+    destinationDirectory = layout.buildDirectory.dir('relink')
+    from(projectDir) {
+        include 'third-party/kwik/**', 'src/main/**', 'settings.gradle', 'build.gradle',
+            'gradlew', 'gradlew.bat', 'gradle/wrapper/**', 'LICENSE', 'README.md'
+    }
+}
+
+jar {
+    archiveBaseName = 'pure-reactive-protocol'
+    from(kwikJar.flatMap { it.archiveFile }) { into 'META-INF/kwik' }
+    from(relinkSources.flatMap { it.archiveFile }) { into 'META-INF/kwik' }
+    from('third-party/kwik') {
+        include 'NOTICE', 'GPL-3.txt', 'LGPL-3.txt', 'relink.py'
+        into 'META-INF/kwik'
+    }
+    from('LICENSE') { into 'META-INF' }
+}
+
+tasks.named('sourcesJar') {
+    from('third-party/kwik') {
+        include 'NOTICE', 'GPL-3.txt', 'LGPL-3.txt', 'relink.py'
+        into 'META-INF/kwik'
+    }
+    from('LICENSE') { into 'META-INF' }
 }
 
 repositories {
@@ -34,7 +77,10 @@ dependencies {
     api('tech.kwik:flupke:0.9.4') {
         exclude group: 'tech.kwik', module: 'kwik'
     }
-    api 'tech.kwik:kwik:0.12.5'
+    // Dependencies of the vendored Kwik 0.12.5 core.
+    implementation 'tech.kwik:agent15:4.0'
+    implementation 'at.favre.lib:hkdf:2.0.0'
+    implementation 'com.io7m.repackage.io.whitfin:io.whitfin.siphash:2.0.1'
 
     compileOnly platform('org.springframework.boot:spring-boot-dependencies:4.1.1')
     compileOnly 'org.springframework.boot:spring-boot-autoconfigure'
@@ -89,6 +135,10 @@ mavenPublishing {
         url = 'https://github.com/joohyoungkim19940805/pure-reactive-protocol'
 
         licenses {
+            license {
+                name = 'GNU Lesser General Public License v3 or later (vendored Kwik only)'
+                url = 'https://www.gnu.org/licenses/lgpl-3.0.html'
+            }
             license {
                 name = 'The Apache License, Version 2.0'
                 url = 'https://www.apache.org/licenses/LICENSE-2.0.txt'

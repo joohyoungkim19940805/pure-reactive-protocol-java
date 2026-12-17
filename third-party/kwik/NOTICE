@@ -1,0 +1,40 @@
+Pure Reactive Protocol Java includes a modified copy of Kwik core 0.12.5
+Original project https://github.com/ptrd/kwik
+Copyright Peter Doornbosch and the contributors named in the source files.
+Kwik is free software under the GNU Lesser General Public License version 3
+or any later version. It comes WITHOUT ANY WARRANTY. See LGPL-3.txt and
+GPL-3.txt here. PRP's independent code remains under the Apache License 2.0.
+You may modify and replace Kwik and reverse engineer for debugging those
+modifications. No registration, third-party publication or signing is needed.
+
+PRP contributors modified Kwik on 2026-12-17. The connection ID manager
+handles zero-length peer CIDs. Sender and server receive loops use virtual
+threads. A ReentrantLock condition supports waiting on Java 21. Per-connection
+callbacks remain serial on a virtual thread. Bounded shared timers run
+idle checks, loss detection and handshake/close deadlines. Recovery probes
+run serially per connection on virtual threads so waiting between probe
+packets does not stall timers for unrelated connections. Connection
+termination cancels individual tasks. The standalone JPMS descriptor is
+preserved outside the classpath source tree as module-info.java.upstream.
+
+Original source artifact
+https://repo.maven.apache.org/maven2/tech/kwik/kwik/0.12.5/kwik-0.12.5-sources.jar
+SHA-256 72dc5f7b4fcce4f8179b4437279ab075213a922f8462f323eaf076fde8ee5dc8
+
+In the PRP binary, META-INF/kwik/ contains the uncombined modified library
+(kwik-0.12.5-prp.jar), both license texts, this notice, relink.py and
+sources.zip. The latter includes the editable Kwik and PRP sources, Gradle
+build files and wrapper. The main JAR already includes the application object
+code. Keep these materials with the binary when redistributing it.
+
+To rebuild on JDK 21 or later, extract META-INF/kwik/sources.zip into an
+empty directory, edit third-party/kwik/src/main/java, and run
+"bash gradlew jar" (Windows "gradlew.bat jar"). The rebuilt PRP artifact is in
+build/libs and the uncombined Kwik JAR is in build/relink. To link the same
+PRP classes to another interface-compatible Kwik, extract relink.py and run
+"python relink.py prp.jar destination" with Python 3.11 or later. Use
+destination/prp-only.jar and your replacement Kwik JAR together on the
+classpath in place of prp.jar. Keep the other runtime dependencies. To rejoin
+them as one JAR run "python relink.py prp.jar destination replacement.jar".
+A replacement may need its own source, notices and dependencies. Update the
+redistribution materials for your changes before distributing a new binary.
