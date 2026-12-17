@@ -3,7 +3,6 @@ package com.byeolnaerim.prp.transport;
 import com.byeolnaerim.prp.StreamAcceptor;
 import com.byeolnaerim.prp.core.ProtocolLimits;
 import com.byeolnaerim.prp.internal.SessionCheckpoint;
-import com.byeolnaerim.prp.internal.CheckpointIO;
 import java.util.ArrayDeque;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
@@ -263,7 +262,7 @@ public final class ResumableTransport implements ReactiveTransport {
         private final Map<Long, Entry> journal = new LinkedHashMap<>();
         private SessionCheckpoint checkpoint;
         private Wire restoring;
-        private ScheduledFuture<?> renewal;
+        private ScheduledFuture<?> renewal, flushAck;
         private Wire wire;
         private long epoch, received, confirmed, highestSent, last, cursor;
         private int journalBytes;
@@ -355,13 +354,17 @@ public final class ResumableTransport implements ReactiveTransport {
 
         private void save(Runnable continuation) {
             if (checkpoint == null) { continuation.run(); return; }
+            if (flushAck != null) {
+                flushAck.cancel(false);
+                flushAck = null;
+            }
             after(checkpoint.saveAsync(epoch, received, confirmed, highestSent, last,
-                journal.values().stream().map(Entry::bytes)::iterator), ignored -> continuation.run());
+                position -> journal.get(position).bytes), ignored -> continuation.run());
         }
 
         private CompletionStage<Void> restore(Wire next, long attempt, long ack) {
             var result = new CompletableFuture<Void>();
-            execute(() -> after(CheckpointIO.submit(() -> checkpoint.load(attempt, ack)), loaded -> {
+            execute(() -> after(checkpoint.loadAsync(attempt, ack), loaded -> {
                 if (!loaded) {
                     next.write(header(REJECT, 0).array()).whenComplete((v, e) -> result.completeExceptionally(
                         new ConnectionLostException("PRS1 recovery unavailable.")));
@@ -481,8 +484,16 @@ public final class ResumableTransport implements ReactiveTransport {
             execute(() -> {
                 if (source != wire) return;
                 if (bytes.length > 4 && bytes[4] == ACK) {
+                    long previous = confirmed;
                     acknowledge(parse(bytes, ACK, 13).getLong());
-                    save(() -> source.subscription.request(1));
+                    // An incoming cumulative receipt only prunes replay. Fold adjacent receipts
+                    // into the next commit. A recovering peer supplies its position again.
+                    if (checkpoint != null && confirmed != previous && flushAck == null) {
+                        flushAck = TIMER.schedule(() -> execute(() -> {
+                            if (flushAck != null) save(() -> {});
+                        }, () -> {}), 5, TimeUnit.MILLISECONDS);
+                    }
+                    source.subscription.request(1);
                 } else {
                     if (bytes.length <= 13 || bytes.length > limits.maxFrameBytes + 13 ||
                         parse(bytes, DATA, bytes.length).getLong() != received + 1 || received == Long.MAX_VALUE)
@@ -541,7 +552,7 @@ public final class ResumableTransport implements ReactiveTransport {
             Runnable reject = () -> result.completeExceptionally(new ConnectionLostException("Rejected PRS1 attachment."));
             execute(() -> {
                 if (checkpoint == null) attach(next, attempt, ack, result, reject);
-                else after(CheckpointIO.submit(checkpoint::ownsRevision), owned -> {
+                else after(checkpoint.ownsRevisionAsync(), owned -> {
                     if (owned) attach(next, attempt, ack, result, reject);
                     else {
                         checkpoint = null;
@@ -595,7 +606,7 @@ public final class ResumableTransport implements ReactiveTransport {
                 if (checkpoint != null) {
                     long delay = Math.max(1, limits.window.toMillis() / 3);
                     renewal = TIMER.scheduleWithFixedDelay(() -> execute(() -> {
-                        if (wire == next) save(() -> {});
+                        if (wire == next && checkpoint.renewalDue(delay)) save(() -> {});
                     }, () -> {}), delay, delay, TimeUnit.MILLISECONDS);
                 }
                 next.owner = this;
@@ -630,6 +641,7 @@ public final class ResumableTransport implements ReactiveTransport {
             if (expiry != null) expiry.cancel(false);
             if (retry != null) retry.cancel(false);
             if (renewal != null) renewal.cancel(false);
+            if (flushAck != null) flushAck.cancel(false);
             unregister.run();
             if (restoring != null) restoring.release();
             if (wire != null) wire.release();

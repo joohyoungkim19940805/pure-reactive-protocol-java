@@ -16,7 +16,7 @@ import static java.nio.file.StandardOpenOption.*;
  * operations per instance. A directory lock fences other processes and an
  * in-memory offset index follows their appends and atomic compactions.
  */
-public final class FileResumeStore implements ResumeStore {
+public final class FileResumeStore implements ResumeStore.Incremental {
     private static final int MAGIC = 0x50524a31, HEADER = 20, RECORD = 60;
     private static final long QUEUE_BYTES = 64L << 20;
     private static final ReentrantLock[] LOCKS = new ReentrantLock[64];
@@ -24,8 +24,12 @@ public final class FileResumeStore implements ResumeStore {
     private static final Executor WRITERS = Executors.newThreadPerTaskExecutor(
         Thread.ofVirtual().name("prp-file-commit-", 0).inheritInheritableThreadLocals(false).factory());
 
-    private record Location(long offset, int length, long revision, long expires, int checksum) {}
-    private record Write(String key, long revision, long expires, byte[] data, CompletableFuture<Boolean> result) {
+    // Negative on-disk revisions mark append records. Old readers reject these.
+    private record Location(long offset, int length, long revision, long expires, int checksum,
+                            Location previous, int total, int depth) {
+        long footprint() { return total + (depth + 1L) * RECORD; }
+    }
+    private record Write(String key, long revision, long expires, byte[] data, boolean append, CompletableFuture<Boolean> result) {
         int size() { return RECORD + (data == null ? 0 : data.length); }
     }
     private final ArrayDeque<Write> pending = new ArrayDeque<>();
@@ -55,7 +59,7 @@ public final class FileResumeStore implements ResumeStore {
         return locked(false, file -> {
             Location row = index.get(key);
             if (row == null || row.expires <= System.currentTimeMillis()) return null;
-            if (row.length > maxBytes) throw new IOException("Invalid PRS1 checkpoint size.");
+            if (row.total > maxBytes) throw new IOException("Invalid PRS1 checkpoint size.");
             return new Snapshot(row.revision, payload(file, key, row));
         });
     }
@@ -69,9 +73,18 @@ public final class FileResumeStore implements ResumeStore {
     }
 
     @Override public CompletableFuture<Boolean> compareAndSetAsync(String key, long revision, long expiresAtMillis, byte[] bytes) {
+        return enqueue(key, revision, expiresAtMillis, bytes, false);
+    }
+
+    @Override public CompletableFuture<Boolean> appendAsync(String key, long revision, long expires, byte[] delta) {
+        if (revision <= 0 || delta.length == 0) throw new IllegalArgumentException("Missing append base or delta");
+        return enqueue(key, revision, expires, delta, true);
+    }
+
+    private CompletableFuture<Boolean> enqueue(String key, long revision, long expiresAtMillis, byte[] bytes, boolean append) {
         validate(key);
         var result = new CompletableFuture<Boolean>();
-        var write = new Write(key, revision, expiresAtMillis, bytes, result);
+        var write = new Write(key, revision, expiresAtMillis, bytes, append, result);
         synchronized (pending) {
             if (pending.size() >= 8192 || (bytes != null && bytes.length > QUEUE_BYTES - RECORD)
                     || queuedBytes + write.size() > QUEUE_BYTES)
@@ -112,7 +125,7 @@ public final class FileResumeStore implements ResumeStore {
                                 && current.revision == write.revision;
                         if (!expiredDelete && (write.revision != revision || (revision == 0 && write.data == null))) continue;
                         long next = write.data == null ? 0 : Math.incrementExact(revision);
-                        Location row = encode(buffer, position + buffer.position(), write.key, next, write.expires, write.data);
+                        Location row = encode(buffer, position + buffer.position(), write.key, next, write.expires, write.data, write.append ? current : null);
                         put(write.key, row);
                         committed[i] = !expiredDelete;
                     }
@@ -152,7 +165,7 @@ public final class FileResumeStore implements ResumeStore {
                 if (purge || now >= sweepAt) {
                     index.values().removeIf(row -> {
                         if (row.expires > now) return false;
-                        liveBytes -= RECORD + row.length;
+                        liveBytes -= row.footprint();
                         return true;
                     });
                     sweepAt = now + 30_000;
@@ -182,23 +195,33 @@ public final class FileResumeStore implements ResumeStore {
         target.flip();
     }
 
-    private static Location encode(ByteBuffer target, long start, String key, long revision, long expires, byte[] bytes) {
+    private static Location encode(ByteBuffer target, long start, String key, long revision, long expires, byte[] bytes, Location previous) throws IOException {
         int length = bytes == null ? 0 : bytes.length;
         int at = target.position();
-        target.putInt(length).putInt(~length).put(HexFormat.of().parseHex(key)).putLong(revision).putLong(expires);
+        target.putInt(length).putInt(~length).put(HexFormat.of().parseHex(key)).putLong(previous == null ? revision : -revision).putLong(expires);
         target.putInt(0);
         if (bytes != null) target.put(bytes);
         var crc = new CRC32C();
         crc.update(target.array(), at, RECORD - 4);
         if (bytes != null) crc.update(bytes);
         target.putInt(at + RECORD - 4, (int) crc.getValue());
-        return new Location(start, length, revision, expires, (int) crc.getValue());
+        return location(start, length, revision, expires, (int) crc.getValue(), previous);
+    }
+
+    private static Location location(long offset, int length, long revision, long expires, int checksum, Location previous)
+            throws IOException {
+        if (revision < 0 || revision == 0 && length != 0 ||
+                previous != null && (previous.revision != revision - 1 || previous.depth >= 32 || length == 0 ||
+                    length > QUEUE_BYTES - previous.total))
+            throw new IOException("Invalid PRS1 revision chain");
+        return new Location(offset, length, revision, expires, checksum, previous,
+            previous == null ? length : previous.total + length, previous == null ? 0 : previous.depth + 1);
     }
 
     private void put(String key, Location row) {
         Location old = row.revision == 0 ? index.remove(key) : index.put(key, row);
-        if (old != null) liveBytes -= RECORD + old.length;
-        if (row.revision != 0) liveBytes += RECORD + row.length;
+        if (old != null) liveBytes -= old.footprint();
+        if (row.revision != 0) liveBytes += row.footprint();
     }
 
     private void refresh(FileChannel file) throws IOException {
@@ -224,9 +247,10 @@ public final class FileResumeStore implements ResumeStore {
             if (end - position - RECORD < length) break;
             String key = HexFormat.of().formatHex(record.array(), 8, 40);
             record.position(40);
-            Location row = new Location(position, length, record.getLong(), record.getLong(), record.getInt());
-            if (row.revision < 0 || row.revision == 0 && length != 0)
-                throw new IOException("Invalid PRS1 revision");
+            long revision = record.getLong();
+            Location previous = revision < 0 ? index.get(key) : null;
+            if (revision < 0 && previous == null) throw new IOException("Missing PRS1 base");
+            Location row = location(position, length, Math.abs(revision), record.getLong(), record.getInt(), previous);
             // Validate metadata and the entire record, including tombstones, before trusting a new owner.
             verify(file, row, record.array(), null);
             put(key, row);
@@ -239,10 +263,10 @@ public final class FileResumeStore implements ResumeStore {
         }
     }
 
-    private static void verify(FileChannel file, Location row, byte[] header, byte[] destination) throws IOException {
+    private static void verify(FileChannel file, Location row, byte[] header, ByteBuffer destination) throws IOException {
         var crc = new CRC32C();
         crc.update(header, 0, RECORD - 4);
-        var buffer = destination != null ? ByteBuffer.wrap(destination) : ByteBuffer.allocate(Math.min(row.length, 16384));
+        var buffer = destination != null ? destination : ByteBuffer.allocate(Math.min(row.length, 16384));
         for (int at = 0; at < row.length; ) {
             buffer.clear().limit(Math.min(row.length - at, buffer.capacity()));
             readAll(file, buffer, row.offset + RECORD + at);
@@ -254,13 +278,16 @@ public final class FileResumeStore implements ResumeStore {
 
     private static byte[] payload(FileChannel file, String key, Location row) throws IOException {
         ByteBuffer header = ByteBuffer.allocate(RECORD);
-        readAll(file, header, row.offset);
-        if (header.getInt() != row.length || header.getInt() != ~row.length
-                || !key.equals(HexFormat.of().formatHex(header.array(), 8, 40))
-                || header.getLong(40) != row.revision || header.getLong(48) != row.expires || header.getInt(56) != row.checksum)
-            throw new IOException("Damaged PRS1 index");
-        byte[] data = new byte[row.length];
-        verify(file, row, header.array(), data);
+        var data = new byte[row.total];
+        for (; row != null; row = row.previous) {
+            readAll(file, header.clear(), row.offset);
+            if (header.getInt() != row.length || header.getInt() != ~row.length
+                    || !key.equals(HexFormat.of().formatHex(header.array(), 8, 40))
+                    || header.getLong(40) != (row.previous == null ? row.revision : -row.revision)
+                    || header.getLong(48) != row.expires || header.getInt(56) != row.checksum)
+                throw new IOException("Damaged PRS1 index");
+            verify(file, row, header.array(), ByteBuffer.wrap(data, row.total - row.length, row.length).slice());
+        }
         return data;
     }
 
@@ -298,7 +325,7 @@ public final class FileResumeStore implements ResumeStore {
                         crc.update(bytes);
                         if (expected != (int) crc.getValue()) throw new IOException("Damaged legacy PRS1 checkpoint");
                         ByteBuffer record = ByteBuffer.allocate(RECORD + bytes.length);
-                        encode(record, output.position(), name.substring(0, 64), revision, expires, bytes);
+                        encode(record, output.position(), name.substring(0, 64), revision, expires, bytes, null);
                         writeAll(output, record.flip());
                     }
                     legacy.add(file);
@@ -324,7 +351,7 @@ public final class FileResumeStore implements ResumeStore {
                     buffer.clear();
                     if (buffer.capacity() < RECORD + data.length) buffer = ByteBuffer.allocate(RECORD + data.length);
                 }
-                updated.put(key, encode(buffer, target.position() + buffer.position(), key, row.revision, row.expires, data));
+                updated.put(key, encode(buffer, target.position() + buffer.position(), key, row.revision, row.expires, data, null));
             }
             writeAll(target, buffer.flip());
             target.force(true);
@@ -332,6 +359,7 @@ public final class FileResumeStore implements ResumeStore {
         }
         index.clear();
         index.putAll(updated);
+        liveBytes = position - HEADER;
         generation = next;
         liveBytes = position - HEADER;
     }

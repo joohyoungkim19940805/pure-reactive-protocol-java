@@ -24,12 +24,20 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.Set;
+import java.util.function.LongFunction;
 import java.util.List;
 import java.util.Map;
 
 /** Projection of the ordered PRP wire. Never serialize application objects or replay completed calls. */
 public final class SessionCheckpoint {
     private static final int FORMAT = 0x50524301;
+    private static final int DELTA = 0x50524401;
+    private static final int MAX_DELTAS = 32;
+    private final Set<BigInteger> changed = new LinkedHashSet<>();
+    private int imageSize, deltas;
+    private long savedLast, savedAt;
     private final ResumeStore store;
     private final Limits limits;
     private final String key;
@@ -94,6 +102,7 @@ public final class SessionCheckpoint {
             if (frame.kind() == FrameKind.CLOSE || frame.kind() == FrameKind.ERROR) retiring = true;
             return;
         }
+        changed.add(id);
         if (frame.kind() == FrameKind.OPEN) {
             if (local) nextLocal = id.add(BigInteger.TWO);
             else highestRemote = id;
@@ -145,25 +154,65 @@ public final class SessionCheckpoint {
         return in.readNBytes(size);
     }
 
-    public CompletionStage<Void> saveAsync(long epoch, long received, long confirmed, long highestSent, long last, Iterable<byte[]> records) {
+    public boolean renewalDue(long intervalMillis) {
+        return System.currentTimeMillis() - savedAt >= intervalMillis;
+    }
+
+    // Calls are serialized by the per-session mailbox, including completion.
+    public CompletionStage<Void> saveAsync(long epoch, long received, long confirmed, long highestSent,
+                                           long last, LongFunction<byte[]> record) {
         if (retiring) return retireAsync();
         if (revision < 0 || welcome == null) return CompletableFuture.completedFuture(null);
+        boolean append = store instanceof ResumeStore.Incremental && imageSize > 0 && deltas < MAX_DELTAS;
+        byte[] bytes = encode(append, epoch, received, confirmed, highestSent, last, record);
+        if (append && bytes.length > limits.maxJournalBytes() - imageSize) {
+            append = false;
+            bytes = encode(false, epoch, received, confirmed, highestSent, last, record);
+        }
+        if (bytes.length > limits.maxJournalBytes()) throw new ConnectionLostException("PRS1 checkpoint budget exhausted.");
+        long now = System.currentTimeMillis();
+        long expires = now + limits.window().toMillis();
+        int size = append ? imageSize + bytes.length : bytes.length;
+        int count = append ? deltas + 1 : 0;
+        var result = append ? ((ResumeStore.Incremental) store).appendAsync(key, revision, expires, bytes)
+                            : store.compareAndSetAsync(key, revision, expires, bytes);
+        return result.thenAccept(committed -> {
+            if (!committed) {
+                revision = -1;
+                throw new ConnectionLostException("PRS1 ownership lost.");
+            }
+            revision++;
+            savedLast = last;
+            savedAt = now;
+            imageSize = size;
+            deltas = count;
+            changed.clear();
+        });
+    }
+
+    private byte[] encode(boolean append, long epoch, long received, long confirmed, long highestSent,
+                          long last, LongFunction<byte[]> record) {
         var bytes = new ByteArrayOutputStream();
         try (var out = new DataOutputStream(bytes)) {
-            out.writeInt(FORMAT);
+            out.writeInt(append ? DELTA : FORMAT);
             out.writeLong(epoch);
             out.writeLong(received);
             out.writeLong(confirmed);
             out.writeLong(highestSent);
             out.writeLong(last);
-            put(out, hello);
-            put(out, welcome);
+            if (!append) {
+                put(out, hello);
+                put(out, welcome);
+            }
             put(out, highestRemote.toByteArray());
             put(out, nextLocal.toByteArray());
-            out.writeInt(streams.size());
-            for (var entry : streams.entrySet()) {
-                Active stream = entry.getValue();
-                put(out, entry.getKey().toByteArray());
+            var ids = append ? changed : streams.keySet();
+            out.writeInt(ids.size());
+            for (var id : ids) {
+                put(out, id.toByteArray());
+                Active stream = streams.get(id);
+                if (append) out.writeBoolean(stream != null);
+                if (stream == null) continue;
                 put(out, stream.open);
                 out.writeBoolean(stream.local);
                 out.writeLong(stream.inCredit);
@@ -174,23 +223,15 @@ public final class SessionCheckpoint {
                 out.writeInt(stream.fragments.size());
                 for (byte[] fragment : stream.fragments) put(out, fragment);
             }
-            for (byte[] record : records) put(out, record);
-            if (bytes.size() > limits.maxJournalBytes()) throw new ConnectionLostException("PRS1 checkpoint budget exhausted.");
-            return store.compareAndSetAsync(key, revision, System.currentTimeMillis() + limits.window().toMillis(),
-                bytes.toByteArray()).thenAccept(committed -> {
-                    if (!committed) {
-                        revision = -1;
-                        throw new ConnectionLostException("PRS1 ownership lost.");
-                    }
-                    revision++;
-                });
+            for (long n = append ? Math.max(savedLast, confirmed) : confirmed; n < last; )
+                put(out, record.apply(++n));
+            return bytes.toByteArray();
         } catch (IOException error) { throw new UncheckedIOException(error); }
     }
 
-    public boolean ownsRevision() {
-        if (revision <= 0) return false;
-        var snapshot = store.load(key, limits.maxJournalBytes());
-        return snapshot != null && snapshot.revision() == revision;
+    public CompletionStage<Boolean> ownsRevisionAsync() {
+        if (revision <= 0) return CompletableFuture.completedFuture(false);
+        return store.loadAsync(key, limits.maxJournalBytes()).thenApply(s -> s != null && s.revision() == revision);
     }
 
     public CompletionStage<Void> retireAsync() {
@@ -200,42 +241,65 @@ public final class SessionCheckpoint {
         return store.compareAndSetAsync(key, expected, 0, null).thenAccept(ignored -> {});
     }
 
-    public boolean load(long attempt, long ack) {
-        ResumeStore.Snapshot snapshot = store.load(key, limits.maxJournalBytes());
-        if (snapshot == null) return false;
-        try (var in = new DataInputStream(new ByteArrayInputStream(snapshot.bytes()))) {
-            if (in.readInt() != FORMAT) return false;
-            epoch = in.readLong();
-            received = in.readLong();
-            confirmed = in.readLong();
-            highestSent = in.readLong();
-            last = in.readLong();
-            if (attempt <= epoch || ack < confirmed || ack > highestSent || confirmed < 0 || received < 1 ||
-                highestSent > last || last - confirmed > limits.maxJournalFrames()) return false;
+    public CompletionStage<Boolean> loadAsync(long attempt, long ack) {
+        return store.loadAsync(key, limits.maxJournalBytes()).thenApply(snapshot -> {
+            if (snapshot == null || snapshot.revision() <= 0 || snapshot.bytes().length > limits.maxJournalBytes())
+                return false;
+            try (var in = new DataInputStream(new ByteArrayInputStream(snapshot.bytes()))) {
+                if (in.readInt() != FORMAT || !apply(in, false)) return false;
+                int count = 0;
+                while (in.available() > 0) {
+                    if (++count > MAX_DELTAS || in.readInt() != DELTA || !apply(in, true)) return false;
+                }
+                if (attempt <= epoch || ack < confirmed || ack > highestSent) return false;
+                revision = snapshot.revision();
+                // A new owner always starts a fresh base, including after an upgrade.
+                restoring = true;
+                return true;
+            } catch (IOException error) { throw new UncheckedIOException(error); }
+        });
+    }
+
+    private boolean apply(DataInputStream in, boolean append) throws IOException {
+        long oldLast = last, oldConfirmed = confirmed;
+        long nextEpoch = in.readLong(), nextReceived = in.readLong(), nextConfirmed = in.readLong();
+        long sent = in.readLong(), nextLast = in.readLong();
+        if (nextEpoch < epoch || nextReceived < Math.max(1, received) || nextConfirmed < confirmed ||
+                sent < highestSent || nextConfirmed > sent || sent > nextLast || nextLast < last ||
+                nextLast - nextConfirmed > limits.maxJournalFrames()) return false;
+        epoch = nextEpoch;
+        received = nextReceived;
+        confirmed = nextConfirmed;
+        highestSent = sent;
+        last = nextLast;
+        if (!append) {
             hello = read(in, limits.maxFrameBytes());
             welcome = read(in, limits.maxFrameBytes());
-            highestRemote = new BigInteger(read(in, 9));
-            nextLocal = new BigInteger(read(in, 9));
-            int count = in.readInt();
-            if (count < 0 || count > in.available() / 32) return false;
-            for (int i = 0; i < count; i++) {
-                BigInteger id = new BigInteger(read(in, 9));
-                Active stream = new Active(read(in, limits.maxFrameBytes()), in.readBoolean());
-                stream.inCredit = in.readLong();
-                stream.outCredit = in.readLong();
-                stream.inClosed = in.readBoolean();
-                stream.outClosed = in.readBoolean();
-                stream.remaining = in.readLong();
-                int fragments = in.readInt();
-                if (stream.inCredit < 0 || stream.outCredit < 0 || fragments < 0 || stream.remaining < 0) return false;
-                for (int n = 0; n < fragments; n++) stream.fragments.add(read(in, limits.maxFrameBytes()));
-                streams.put(id, stream);
+        }
+        highestRemote = new BigInteger(read(in, 9));
+        nextLocal = new BigInteger(read(in, 9));
+        int count = in.readInt();
+        if (count < 0 || count > in.available() / 6) return false;
+        for (int i = 0; i < count; i++) {
+            BigInteger id = new BigInteger(read(in, 9));
+            if (append && !in.readBoolean()) {
+                streams.remove(id);
+                continue;
             }
-            for (long n = confirmed; n < last; n++) unconfirmed.add(read(in, limits.maxFrameBytes() + 13));
-            if (in.available() != 0) return false;
-            revision = snapshot.revision();
-            restoring = true;
-            return true;
-        } catch (IOException error) { throw new UncheckedIOException(error); }
+            Active stream = new Active(read(in, limits.maxFrameBytes()), in.readBoolean());
+            stream.inCredit = in.readLong();
+            stream.outCredit = in.readLong();
+            stream.inClosed = in.readBoolean();
+            stream.outClosed = in.readBoolean();
+            stream.remaining = in.readLong();
+            int fragments = in.readInt();
+            if (stream.inCredit < 0 || stream.outCredit < 0 || fragments < 0 || stream.remaining < 0) return false;
+            for (int n = 0; n < fragments; n++) stream.fragments.add(read(in, limits.maxFrameBytes()));
+            streams.put(id, stream);
+        }
+        if (append) unconfirmed.subList(0, (int) (Math.min(confirmed, oldLast) - oldConfirmed)).clear();
+        for (long n = Math.max(oldLast, confirmed); n < last; n++)
+            unconfirmed.add(read(in, limits.maxFrameBytes() + 13));
+        return true;
     }
 }

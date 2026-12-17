@@ -93,4 +93,22 @@ class FileResumeStoreTest {
         assertArrayEquals(new byte[]{9}, reopened.load(key, 1).bytes());
         assertArrayEquals(new byte[]{(byte) 2999}, reopened.load("%064x".formatted(2999), 1).bytes());
     }
+
+    @Test void appendsAreFencedBoundedAndSurviveCompaction(@TempDir Path dir) throws Exception {
+        var first = new FileResumeStore(dir);
+        var second = new FileResumeStore(dir);
+        String key = "1".repeat(64);
+        assertTrue(first.compareAndSet(key, 0, Long.MAX_VALUE, new byte[]{1}));
+        assertTrue(second.appendAsync(key, 1, Long.MAX_VALUE, new byte[]{2,3}).get());
+        assertFalse(first.appendAsync(key, 1, Long.MAX_VALUE, new byte[]{4}).get());
+        assertTrue(first.appendAsync(key, 2, Long.MAX_VALUE, new byte[]{4}).get());
+        assertArrayEquals(new byte[]{1,2,3,4}, second.loadAsync(key, 4).toCompletableFuture().get().bytes());
+        assertThrows(UncheckedIOException.class, () -> second.load(key, 3));
+        second.purgeExpired();
+        assertArrayEquals(new byte[]{1,2,3,4}, first.load(key, 4).bytes());
+        assertTrue(first.compareAndSet(key, 3, Long.MAX_VALUE, new byte[]{5}));
+        assertArrayEquals(new byte[]{5}, second.load(key, 1).bytes());
+        assertTrue(second.compareAndSet(key, 4, 0, null));
+        assertFalse(first.appendAsync(key, 4, Long.MAX_VALUE, new byte[]{6}).get());
+    }
 }

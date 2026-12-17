@@ -11,6 +11,33 @@ public interface ResumeStore {
     /** Return null for an unknown or expired key. Bound reads before allocating. */
     Snapshot load(String key, int maxBytes);
 
+    /** Implementations with nonblocking drivers override this method. */
+    default java.util.concurrent.CompletionStage<Snapshot> loadAsync(String key, int maxBytes) {
+        return com.byeolnaerim.prp.internal.CheckpointIO.submit(() -> load(key, maxBytes));
+    }
+
+    /** Opt-in append contract. Load returns the base plus all subsequent deltas in order.
+     * A successful replacement discards the previous chain. Same fencing as compareAndSet. */
+    interface Incremental extends ResumeStore {
+        java.util.concurrent.CompletionStage<Boolean> appendAsync(
+            String key, long revision, long expiresAtMillis, byte[] delta);
+    }
+
+    /** Compatibility entry points for synchronous callers only. */
+    interface Reactive extends Incremental {
+        @Override java.util.concurrent.CompletionStage<Snapshot> loadAsync(String key, int maxBytes);
+        @Override java.util.concurrent.CompletionStage<Boolean> compareAndSetAsync(
+            String key, long revision, long expiresAtMillis, byte[] bytes);
+
+        @Override default Snapshot load(String key, int maxBytes) {
+            return loadAsync(key, maxBytes).toCompletableFuture().join();
+        }
+
+        @Override default boolean compareAndSet(String key, long revision, long expiresAtMillis, byte[] bytes) {
+            return compareAndSetAsync(key, revision, expiresAtMillis, bytes).toCompletableFuture().join();
+        }
+    }
+
     /**
      * Create with revision zero, otherwise update only a matching live revision.
      * Store revision + 1 on success. A null payload retires the key.
