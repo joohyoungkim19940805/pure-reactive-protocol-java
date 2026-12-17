@@ -9,6 +9,8 @@ For opt-in [PRP/1 recovery](RESUME.md), connect with
 share a `ResumableTransport.Registry` across attachments. Call
 `registry.accept(carrier, authenticatedScope)` and pass only a present
 transport to `runtime.accept`. Close the registry at shutdown.
+For server restarts and transfers, supply a shared `ResumeStore` and a
+`StreamAcceptor` for restored streams as described in [recovery](RESUME.md).
 
 `PrpRuntime.builder().closeTimeout(duration)` bounds the native CLOSE flush
 (default one second). A pending heartbeat never queues additional probes.

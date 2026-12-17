@@ -6,6 +6,8 @@ import com.byeolnaerim.prp.ReactiveSession;
 import com.byeolnaerim.prp.ReactiveStream;
 import com.byeolnaerim.prp.SessionState;
 import com.byeolnaerim.prp.StreamMessage;
+import com.byeolnaerim.prp.StreamAcceptor;
+import com.byeolnaerim.prp.transport.FileResumeStore;
 import com.byeolnaerim.prp.core.LivenessOptions;
 import com.byeolnaerim.prp.core.ProtocolLimits;
 import com.byeolnaerim.prp.core.PrpRuntime;
@@ -87,6 +89,64 @@ class StreamLifecycleConcurrencyTest {
             assertTrue(fromClient.items.isEmpty());
             assertTrue(fromServer.items.isEmpty());
             client.close().toCompletableFuture().get(2, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    void restartRestoresCompactStreamsAndSkipsAlreadyDeliveredData(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir) throws Exception {
+        var runtime = PrpRuntime.builder().compactFrames(true).build();
+        var sessions = new LinkedBlockingQueue<ReactiveSession>();
+        var streams = new LinkedBlockingQueue<ReactiveStream>();
+        StreamAcceptor rebind = new StreamAcceptor() {
+            public boolean accepts(ReactiveSession session, ReactiveStream stream) { return true; }
+            public CompletionStage<Void> handle(ReactiveSession session, ReactiveStream stream) {
+                streams.add(stream);
+                return CompletableFuture.completedFuture(null);
+            }
+        };
+        var server = PrpRuntime.builder().compactFrames(true).streamAcceptor(rebind).build();
+        class Dial implements ReactiveTransport {
+            volatile ResumableTransport.Registry target;
+            public String id() { return "restart"; }
+            public CompletionStage<TransportConnection> connect() {
+                var pair = MemoryTransport.pair();
+                target.accept(pair.right(), "user").thenAccept(fresh -> fresh.ifPresent(
+                    transport -> server.accept(transport).thenAccept(sessions::add)));
+                return pair.left().connect();
+            }
+        }
+        try (var first = new ResumableTransport.Registry(1, ResumableTransport.Limits.DEFAULT, new FileResumeStore(dir), rebind);
+             var second = new ResumableTransport.Registry(1, ResumableTransport.Limits.DEFAULT, new FileResumeStore(dir), rebind)) {
+            var dial = new Dial();
+            dial.target = first;
+            var client = runtime.connect(new ResumableTransport(dial)).toCompletableFuture().get(3, TimeUnit.SECONDS);
+            assertEquals(client.sessionId(), sessions.poll(2, TimeUnit.SECONDS).sessionId());
+            var local = client.open().toCompletableFuture().get(2, TimeUnit.SECONDS);
+            var remote = streams.poll(2, TimeUnit.SECONDS);
+            Messages before = new Messages(), after = new Messages(), replies = new Messages();
+            remote.subscribe(before);
+            local.subscribe(replies);
+            local.send(new byte[]{1}).toCompletableFuture().get(2, TimeUnit.SECONDS);
+            assertArrayEquals(new byte[]{1}, before.items.poll(2, TimeUnit.SECONDS));
+            remote.send(new byte[]{2}).toCompletableFuture().get(2, TimeUnit.SECONDS);
+            assertArrayEquals(new byte[]{2}, replies.items.poll(2, TimeUnit.SECONDS));
+            dial.target = second;
+            first.close();
+            var restored = sessions.poll(4, TimeUnit.SECONDS);
+            assertNotNull(restored);
+            assertEquals(client.sessionId(), restored.sessionId());
+            ReactiveStream resumed = streams.poll(2, TimeUnit.SECONDS);
+            assertEquals(local.id(), resumed.id());
+            resumed.subscribe(after);
+            local.send(new byte[]{3}).toCompletableFuture().get(2, TimeUnit.SECONDS);
+            assertArrayEquals(new byte[]{3}, after.items.poll(2, TimeUnit.SECONDS));
+            resumed.send(new byte[]{4}).toCompletableFuture().get(2, TimeUnit.SECONDS);
+            assertArrayEquals(new byte[]{4}, replies.items.poll(2, TimeUnit.SECONDS));
+            var another = client.open().toCompletableFuture().get(2, TimeUnit.SECONDS);
+            assertEquals(another.id(), streams.poll(2, TimeUnit.SECONDS).id());
+            client.close().toCompletableFuture().get(2, TimeUnit.SECONDS);
+            assertTrue(after.items.isEmpty());
+            assertTrue(replies.items.isEmpty());
         }
     }
 

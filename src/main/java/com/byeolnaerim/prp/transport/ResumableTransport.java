@@ -1,6 +1,8 @@
 package com.byeolnaerim.prp.transport;
 
+import com.byeolnaerim.prp.StreamAcceptor;
 import com.byeolnaerim.prp.core.ProtocolLimits;
+import com.byeolnaerim.prp.internal.SessionCheckpoint;
 import com.byeolnaerim.prp.error.ConnectionLostException;
 import com.byeolnaerim.prp.error.ProtocolViolationException;
 import com.byeolnaerim.prp.internal.BoundedPublisher;
@@ -48,6 +50,9 @@ public final class ResumableTransport implements ReactiveTransport {
     public interface Recovery extends TransportConnection {
         void listen(Consumer<Boolean> paused);
         void interrupt();
+        default SessionCheckpoint checkpoint() { return null; }
+        default void restored() {}
+        default CompletionStage<Void> writeBatch(List<byte[]> frames) { throw new UnsupportedOperationException(); }
     }
 
     private final ReactiveTransport carrier;
@@ -78,37 +83,58 @@ public final class ResumableTransport implements ReactiveTransport {
         private final SecureRandom random = new SecureRandom();
         private final Semaphore capacity;
         private final Limits limits;
+        private final ResumeStore store;
+        private final StreamAcceptor rebind;
         private volatile boolean closed;
 
         public Registry(int maxSessions, Limits limits) {
+            this(maxSessions, limits, null, null);
+        }
+
+        /** The recovery acceptor rebinds surviving streams, including server-initiated ones. */
+        public Registry(int maxSessions, Limits limits, ResumeStore store, StreamAcceptor rebind) {
+            if ((store == null) != (rebind == null)) throw new IllegalArgumentException("Supply both store and recovery acceptor.");
+            this.store = store;
+            this.rebind = rebind;
             if (maxSessions <= 0) throw new IllegalArgumentException("Invalid PRS1 registry capacity.");
             this.limits = Objects.requireNonNull(limits);
             capacity = new Semaphore(maxSessions);
         }
         public int size() { return sessions.size(); }
 
-        /** Only an initial attachment returns a transport to pass to runtime.accept(). */
+        /** Pass every present result to runtime.accept(), including restored sessions. */
         public CompletionStage<Optional<ReactiveTransport>> accept(ReactiveTransport transport, String scope) {
             if (scope == null || scope.isBlank()) throw new IllegalArgumentException("Missing PRS1 scope.");
             return handshake(transport, limits, wire -> wire.first.thenCompose(request -> {
                 if (closed || wire.released.get()) return reject(wire);
                 byte[] token = new byte[32];
-                if (request.length > 4 && request[4] == RESUME) {
+                boolean restore = request.length > 4 && request[4] == RESUME;
+                long attempt, ack;
+                if (restore) {
                     var input = parse(request, RESUME, 53);
                     input.get(token);
                     Link existing = sessions.get(new Key(scope, Base64.getEncoder().encodeToString(token)));
-                    if (existing == null) return reject(wire);
-                    return existing.replace(wire, input.getLong(), input.getLong()).thenApply(ignored -> Optional.empty());
+                    attempt = input.getLong();
+                    ack = input.getLong();
+                    if (existing != null) return existing.replace(wire, attempt, ack).thenApply(ignored -> Optional.empty());
+                    if (store == null) return reject(wire);
+                } else {
+                    parse(request, START, 5);
+                    random.nextBytes(token);
+                    attempt = ack = 0;
                 }
-                parse(request, START, 5);
                 if (!capacity.tryAcquire()) return reject(wire);
-                random.nextBytes(token);
                 Key key = new Key(scope, Base64.getEncoder().encodeToString(token));
                 Link link = new Link(limits, token, null, () -> {
                     sessions.remove(key);
                     capacity.release();
                 });
-                sessions.put(key, link);
+                if (store != null) link.checkpoint = new SessionCheckpoint(store, limits, scope, token, rebind);
+                if (sessions.putIfAbsent(key, link) != null) {
+                    capacity.release();
+                    link.events.shutdown();
+                    return CompletableFuture.failedFuture(new ConnectionLostException());
+                }
                 if (closed) {
                     link.close(null, "registry closed");
                     return reject(wire);
@@ -118,8 +144,10 @@ public final class ResumableTransport implements ReactiveTransport {
                     wire.abandon.run();
                     return CompletableFuture.failedFuture(new ConnectionLostException());
                 }
-                return wire.write(header(ACCEPT, 32).put(token).array()).thenApply(ignored -> {
-                    link.bind(wire, 0);
+                CompletionStage<Void> admitted = restore ? link.restore(wire, attempt, ack)
+                    : wire.write(header(ACCEPT, 32).put(token).array());
+                return admitted.thenApply(ignored -> {
+                    if (!restore) link.bind(wire, 0);
                     return Optional.<ReactiveTransport>of(new ReactiveTransport() {
                         @Override public String id() { return "prp-resume"; }
                         @Override public CompletionStage<TransportConnection> connect() { return CompletableFuture.completedFuture(link); }
@@ -134,7 +162,7 @@ public final class ResumableTransport implements ReactiveTransport {
         }
         @Override public void close() {
             closed = true;
-            sessions.values().forEach(link -> link.close(null, "registry closed"));
+            sessions.values().forEach(Link::shutdown);
         }
     }
 
@@ -218,6 +246,9 @@ public final class ResumableTransport implements ReactiveTransport {
         private final CompletableFuture<TransportCloseEvent> closed = new CompletableFuture<>();
         private final AtomicBoolean claimed = new AtomicBoolean();
         private final Map<Long, Entry> journal = new LinkedHashMap<>();
+        private SessionCheckpoint checkpoint;
+        private Wire restoring;
+        private ScheduledFuture<?> renewal;
         private Wire wire;
         private long epoch, received, confirmed, highestSent, last, cursor;
         private int journalBytes;
@@ -257,23 +288,90 @@ public final class ResumableTransport implements ReactiveTransport {
         }
         @Override public void interrupt() { execute(() -> { if (wire != null) lost(wire); }, () -> {}); }
 
-        @Override public CompletionStage<Void> write(byte[] frame) {
-            CompletableFuture<Void> result = new CompletableFuture<>();
+        @Override public SessionCheckpoint checkpoint() { return checkpoint; }
+
+        private void save() {
+            checkpoint.save(epoch, received, confirmed, highestSent, last, journal.values().stream().map(Entry::bytes)::iterator);
+        }
+
+        private CompletionStage<Void> restore(Wire next, long attempt, long ack) {
+            var result = new CompletableFuture<Void>();
             execute(() -> {
-                if (frame.length == 0 || frame.length > limits.maxFrameBytes || last == Long.MAX_VALUE ||
-                    journal.size() >= limits.maxJournalFrames || frame.length + 13 > limits.maxJournalBytes - journalBytes) {
-                    var error = new ConnectionLostException("PRS1 replay budget exhausted.");
-                    result.completeExceptionally(error);
-                    end(error, error.getMessage());
+                if (!checkpoint.load(attempt, ack)) {
+                    next.write(header(REJECT, 0).array()).whenComplete((v, e) -> result.completeExceptionally(
+                        new ConnectionLostException("PRS1 recovery unavailable.")));
                     return;
                 }
-                byte[] bytes = header(DATA, 8 + frame.length).putLong(++last).put(frame).array();
-                journalBytes += bytes.length;
-                journal.put(last, new Entry(bytes, result));
+                epoch = attempt;
+                received = checkpoint.received;
+                confirmed = checkpoint.confirmed;
+                highestSent = checkpoint.highestSent;
+                last = checkpoint.last;
+                long position = confirmed;
+                for (byte[] record : checkpoint.unconfirmed) {
+                    if (parse(record, DATA, record.length).getLong() != ++position)
+                        throw new ProtocolViolationException("Invalid PRS1 checkpoint journal.");
+                    journalBytes += record.length;
+                    journal.put(position, new Entry(record, new CompletableFuture<>()));
+                }
+                checkpoint.unconfirmed.clear();
+                acknowledge(ack);
+                if (next.released.get()) throw new ConnectionLostException();
+                save(); // compare-and-set fences the previous writer before any restored callbacks
+                restoring = next;
+                expiry = TIMER.schedule(() -> execute(this::abandonRestore, () -> {}), limits.attemptTimeout.toMillis(), TimeUnit.MILLISECONDS);
+                incoming.emit(checkpoint.hello());
+                result.complete(null);
+            }, () -> result.completeExceptionally(new ConnectionLostException()));
+            return result;
+        }
+
+        private void abandonRestore() {
+            if (restoring == null) return;
+            checkpoint = null;
+            end(new ConnectionLostException("PRS1 restore interrupted."), "restore interrupted");
+        }
+
+        @Override public void restored() {
+            execute(() -> {
+                Wire next = restoring;
+                if (next == null) return;
+                next.write(header(OK, 16).putLong(epoch).putLong(received).array()).whenComplete((v, error) ->
+                    execute(() -> {
+                        if (error != null || next.released.get()) { abandonRestore(); return; }
+                        restoring = null;
+                        activate(next, confirmed);
+                    }, next::release));
+            }, () -> {});
+        }
+
+        @Override public CompletionStage<Void> write(byte[] frame) { return writeBatch(List.of(frame)); }
+
+        @Override public CompletionStage<Void> writeBatch(List<byte[]> frames) {
+            CompletableFuture<Void> result = new CompletableFuture<>();
+            execute(() -> {
+                if (restoring != null && !welcomeChecked) {
+                    if (frames.size() != 1 || !checkpoint.matchesWelcome(frames.getFirst()))
+                        throw new ProtocolViolationException("Incompatible PRS1 recovery runtime.");
+                    welcomeChecked = true;
+                    result.complete(null);
+                    return;
+                }
+                for (byte[] frame : frames) {
+                    if (frame.length == 0 || frame.length > limits.maxFrameBytes || last == Long.MAX_VALUE ||
+                        journal.size() >= limits.maxJournalFrames || frame.length + 13 > limits.maxJournalBytes - journalBytes)
+                        throw new ConnectionLostException("PRS1 replay budget exhausted.");
+                    if (checkpoint != null) checkpoint.record(frame, true);
+                    byte[] bytes = header(DATA, 8 + frame.length).putLong(++last).put(frame).array();
+                    journalBytes += bytes.length;
+                    journal.put(last, new Entry(bytes, frame == frames.getLast() ? result : new CompletableFuture<>()));
+                }
+                if (checkpoint != null && (wire == null || sending || (ackPending && !lastWasAck) || cursor < highestSent)) save();
                 pump();
             }, () -> result.completeExceptionally(new ConnectionLostException()));
             return result;
         }
+        private boolean welcomeChecked;
 
         private void acknowledge(long value) {
             if (value < confirmed || value > highestSent) throw new ProtocolViolationException("Invalid PRS1 acknowledgement.");
@@ -291,7 +389,12 @@ public final class ResumableTransport implements ReactiveTransport {
             if (entry == null && !ackPending) return;
             sending = true;
             lastWasAck = entry == null;
-            if (entry != null) highestSent = Math.max(highestSent, ++cursor);
+            if (entry != null) {
+                if (++cursor > highestSent) {
+                    highestSent = cursor;
+                    if (checkpoint != null) save();
+                }
+            }
             else ackPending = false;
             byte[] bytes = entry == null ? header(ACK, 8).putLong(received).array() : entry.bytes;
             source.write(bytes).whenComplete((ignored, error) -> execute(() -> {
@@ -308,13 +411,18 @@ public final class ResumableTransport implements ReactiveTransport {
                 if (source != wire) return;
                 if (bytes.length > 4 && bytes[4] == ACK) {
                     acknowledge(parse(bytes, ACK, 13).getLong());
+                    if (checkpoint != null) save();
                 } else {
                     if (bytes.length <= 13 || bytes.length > limits.maxFrameBytes + 13 ||
                         parse(bytes, DATA, bytes.length).getLong() != received + 1 || received == Long.MAX_VALUE)
                         throw new ProtocolViolationException("Invalid PRS1 delivery sequence.");
-                    if (!incoming.emit(Arrays.copyOfRange(bytes, 13, bytes.length)))
-                        throw new ConnectionLostException("PRS1 inbound queue exhausted.");
+                    byte[] raw = Arrays.copyOfRange(bytes, 13, bytes.length);
                     received++;
+                    if (checkpoint != null) {
+                        checkpoint.record(raw, false);
+                        save();
+                    }
+                    if (!incoming.emit(raw)) throw new ConnectionLostException("PRS1 inbound queue exhausted.");
                     ackPending = true;
                     pump();
                 }
@@ -326,6 +434,8 @@ public final class ResumableTransport implements ReactiveTransport {
             if (previous != wire) return;
             wire = null;
             previous.release();
+            if (renewal != null) renewal.cancel(false);
+            if (checkpoint != null) save();
             expiry = TIMER.schedule(() -> execute(() -> {
                 if (wire == null) end(new ConnectionLostException("PRS1 recovery window expired."), "expired");
             }, () -> {}), limits.window.toMillis(), TimeUnit.MILLISECONDS);
@@ -357,9 +467,14 @@ public final class ResumableTransport implements ReactiveTransport {
             CompletableFuture<Void> result = new CompletableFuture<>();
             Runnable reject = () -> result.completeExceptionally(new ConnectionLostException("Rejected PRS1 attachment."));
             execute(() -> {
-                if (attempt <= epoch || ack < confirmed || ack > highestSent) { reject.run(); return; }
+                if (checkpoint != null && !checkpoint.ownsRevision()) {
+                    checkpoint = null;
+                    throw new ConnectionLostException("PRS1 session was transferred.");
+                }
+                if (restoring != null || attempt <= epoch || ack < confirmed || ack > highestSent) { reject.run(); return; }
                 epoch = attempt;
                 if (wire != null) lost(wire);
+                if (checkpoint != null) save();
                 next.write(header(OK, 16).putLong(epoch).putLong(received).array()).whenComplete((ignored, error) ->
                     execute(() -> {
                         if (error != null || attempt != epoch || next.released.get()) { reject.run(); return; }
@@ -386,6 +501,13 @@ public final class ResumableTransport implements ReactiveTransport {
                 expiry = null;
                 notify.accept(false);
             }
+            if (checkpoint != null) {
+                save();
+                long delay = Math.max(1, limits.window.toMillis() / 3);
+                renewal = TIMER.scheduleWithFixedDelay(() -> execute(() -> {
+                    if (wire == next) save();
+                }, () -> {}), delay, delay, TimeUnit.MILLISECONDS);
+            }
             next.owner = this;
             next.ended.thenRun(() -> execute(() -> lost(next), () -> {}));
             next.subscription.request(1);
@@ -398,12 +520,24 @@ public final class ResumableTransport implements ReactiveTransport {
             return closed.thenApply(ignored -> null);
         }
 
+        private void shutdown() {
+            execute(() -> {
+                if (checkpoint != null) {
+                    if (wire != null) save();
+                    checkpoint = null;
+                }
+                end(null, "registry closed");
+            }, () -> {});
+        }
+
         private void end(Throwable error, String reason) {
             if (!closed.complete(new TransportCloseEvent(null, reason))) return;
             events.shutdown();
             if (expiry != null) expiry.cancel(false);
             if (retry != null) retry.cancel(false);
+            if (renewal != null) renewal.cancel(false);
             unregister.run();
+            if (restoring != null) restoring.release();
             if (wire != null) wire.release();
             wire = null;
             for (Entry entry : journal.values())
@@ -411,6 +545,7 @@ public final class ResumableTransport implements ReactiveTransport {
             journal.clear();
             if (error == null) incoming.complete();
             else incoming.fail(error);
+            if (checkpoint != null) checkpoint.retire();
         }
     }
 }

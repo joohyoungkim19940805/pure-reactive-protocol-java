@@ -445,6 +445,8 @@ public final class ReactiveSessionImpl implements ReactiveSession, SessionIntern
                 applyPeerLimits();
                 applyDatagramCapability();
             }
+            SessionCheckpoint checkpoint = connection instanceof ResumableTransport.Recovery recovery ? recovery.checkpoint() : null;
+            if (checkpoint != null) checkpoint.configure(compactFrames(), runtime.limits(), outboundLimits);
             return attachExtensions().thenCompose(ignored -> {
                 List<CapabilityDescriptor> responseCapabilities = new ArrayList<>();
                 for (NegotiatedCapability capability : negotiated) responseCapabilities.add(new CapabilityDescriptor(capability.id(), capability.version(), capability.version(), capability.local().parameters()));
@@ -454,6 +456,7 @@ public final class ReactiveSessionImpl implements ReactiveSession, SessionIntern
                 return writeFrame(FrameKind.WELCOME, BigInteger.ZERO, 0, 0, attributes, new byte[0], true);
             }).thenRun(() -> {
                 synchronized (ReactiveSessionImpl.this) { transition(SessionState.READY); }
+                if (checkpoint != null && checkpoint.restoring) restoreStreams(checkpoint);
                 startLiveness();
                 ready.complete(this);
             }).exceptionally(error -> { handshakeFailed(Stages.unwrap(error)); return null; });
@@ -461,6 +464,65 @@ public final class ReactiveSessionImpl implements ReactiveSession, SessionIntern
             handshakeFailed(error);
             return Stages.failed(error);
         }
+    }
+
+    private void restoreStreams(SessionCheckpoint checkpoint) {
+        List<ReactiveStream> active = new ArrayList<>();
+        synchronized (this) {
+            nextStreamId = checkpoint.nextLocal;
+            highestRemoteStreamId = checkpoint.highestRemote;
+            expectedIncomingSequence = BigInteger.valueOf(checkpoint.received).add(BigInteger.ONE);
+            outgoingSequence = BigInteger.valueOf(checkpoint.last).add(BigInteger.ONE);
+            for (var entry : checkpoint.streams.entrySet()) {
+                var saved = entry.getValue();
+                ProtocolFrame open = checkpoint.decode(saved.open, saved.local);
+                if (open.kind() != FrameKind.OPEN || !open.streamId().equals(entry.getKey()))
+                    throw new ProtocolViolationException("Invalid PRS1 stream checkpoint.");
+                StreamState stream = createStreamState(open.streamId(), open.attributes(), saved.local);
+                if (saved.local) localActiveStreams++;
+                else remoteActiveStreams++;
+                if (remoteActiveStreams > runtime.limits().maxInboundStreams() || localActiveStreams > remoteMaxInboundStreams ||
+                        stream.retainedAttributeBytes > runtime.limits().maxRetainedStreamAttributeBytes() - retainedStreamAttributeBytes)
+                    throw new ProtocolViolationException("Recovered streams exceed runtime limits.");
+                retainedStreamAttributeBytes += stream.retainedAttributeBytes;
+                stream.inboundCredit = saved.inCredit;
+                stream.outboundCredit = saved.outCredit;
+                stream.inboundClosed = saved.inClosed;
+                stream.outboundClosed = saved.outClosed;
+                if (!saved.fragments.isEmpty()) {
+                    ProtocolFrame first = checkpoint.decode(saved.fragments.getFirst(), false);
+                    int total = Math.toIntExact(first.fragmentLength());
+                    if (total > runtime.limits().maxInboundItemBytes() || total > runtime.limits().maxInFlightReassemblyBytes() - inFlightReassemblyBytes.get())
+                        throw new ProtocolViolationException("Recovered item exceeds reassembly limits.");
+                    inFlightReassemblyBytes.addAndGet(total);
+                    stream.reassembly = new Reassembly(new byte[total], first.attributes(), 0);
+                    for (byte[] raw : saved.fragments) {
+                        byte[] data = checkpoint.decode(raw, false).payload();
+                        System.arraycopy(data, 0, stream.reassembly.data, stream.reassembly.offset, data.length);
+                        stream.reassembly.offset += data.length;
+                    }
+                    if (total - stream.reassembly.offset != saved.remaining)
+                        throw new ProtocolViolationException("Invalid PRS1 fragment checkpoint.");
+                }
+                stream.recoveredDemand = saved.inCredit + (stream.reassembly == null ? 0 : 1);
+                if (saved.inClosed) stream.incoming.complete();
+                streams.put(stream.id, stream);
+                active.add(new ReactiveStreamImpl(stream));
+            }
+            checkpoint.restoring = false;
+        }
+        for (ReactiveStream stream : active) {
+            try {
+                if (!checkpoint.rebind.accepts(this, stream)) {
+                    stream.cancel("No recovery handler for this stream.");
+                    continue;
+                }
+                checkpoint.rebind.handle(this, stream).whenComplete((ignored, error) -> {
+                    if (error != null && !stream.closed()) stream.fail(Stages.unwrap(error));
+                });
+            } catch (Throwable error) { stream.fail(error); }
+        }
+        ((ResumableTransport.Recovery) connection).restored();
     }
 
     private CompletionStage<Void> handleWelcome(ProtocolFrame frame) {
@@ -789,7 +851,10 @@ public final class ReactiveSessionImpl implements ReactiveSession, SessionIntern
         }
         long toGrant;
         synchronized (stream) {
-            toGrant = Math.min(requested, MAX_CREDIT - stream.inboundCredit);
+            // Replacing a subscriber must not grant the peer the same outstanding credit twice.
+            long covered = Math.min(requested, stream.recoveredDemand);
+            stream.recoveredDemand -= covered;
+            toGrant = Math.min(requested - covered, MAX_CREDIT - stream.inboundCredit);
             if (toGrant <= 0) return Stages.completed();
             stream.inboundCredit += toGrant;
         }
@@ -842,6 +907,23 @@ public final class ReactiveSessionImpl implements ReactiveSession, SessionIntern
         int fragmentCount = (remaining + fragmentCapacity - 1) / fragmentCapacity;
         int frameCount = 1 + fragmentCount;
         return enqueueWrite(() -> {
+            // Persist the complete outbound item before a peer can receive its first fragment.
+            if (connection instanceof ResumableTransport.Recovery recovery && recovery.checkpoint() != null) {
+                List<byte[]> batch = new ArrayList<>();
+                BigInteger sequence;
+                synchronized (this) { sequence = outgoingSequence; }
+                for (int index = 0; index < frameCount; index++) {
+                    int offset = index == 0 ? 0 : firstBytes + (index - 1) * fragmentCapacity;
+                    int end = index == 0 ? firstBytes : Math.min(data.length, offset + fragmentCapacity);
+                    ProtocolFrame frame = new ProtocolFrame(index == 0 ? FrameKind.DATA : FrameKind.FRAGMENT,
+                        stream.id, sequence.add(BigInteger.valueOf(index)), index == 0 ? FrameCodec.DATA_FRAGMENTED_FLAG : 0,
+                        index == 0 ? data.length : 0, index == 0 ? attributes : List.of(), Arrays.copyOfRange(data, offset, end));
+                    batch.add(compactFrames() ? CompactFrameCodec.encode(frame, outboundLimits) : FrameCodec.encode(frame, outboundLimits));
+                }
+                return recovery.writeBatch(batch).thenRun(() -> {
+                    synchronized (ReactiveSessionImpl.this) { outgoingSequence = sequence.add(BigInteger.valueOf(frameCount)); }
+                });
+            }
             CompletableFuture<Void> tail = CompletableFuture.completedFuture(null);
             for (int index = 0; index < frameCount; index++) {
                 int current = index;
@@ -1250,6 +1332,7 @@ public final class ReactiveSessionImpl implements ReactiveSession, SessionIntern
         private final int retainedAttributeBytes;
         private BoundedPublisher<StreamMessage> incoming;
         private long inboundCredit;
+        private long recoveredDemand;
         private long outboundCredit;
         private boolean outboundClosed;
         private boolean inboundClosed;
