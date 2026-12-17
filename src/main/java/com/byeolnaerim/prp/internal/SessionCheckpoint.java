@@ -20,6 +20,8 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -33,6 +35,7 @@ public final class SessionCheckpoint {
     private final String key;
     final StreamAcceptor rebind;
     private long revision;
+    private boolean retiring;
     private boolean compact;
     private ProtocolLimits inbound, outbound;
     private byte[] hello, welcome;
@@ -88,7 +91,7 @@ public final class SessionCheckpoint {
         ProtocolFrame frame = decode(raw, local);
         BigInteger id = frame.streamId();
         if (id.signum() == 0) {
-            if (frame.kind() == FrameKind.CLOSE || frame.kind() == FrameKind.ERROR) retire();
+            if (frame.kind() == FrameKind.CLOSE || frame.kind() == FrameKind.ERROR) retiring = true;
             return;
         }
         if (frame.kind() == FrameKind.OPEN) {
@@ -142,8 +145,9 @@ public final class SessionCheckpoint {
         return in.readNBytes(size);
     }
 
-    public void save(long epoch, long received, long confirmed, long highestSent, long last, Iterable<byte[]> records) {
-        if (revision < 0 || welcome == null) return;
+    public CompletionStage<Void> saveAsync(long epoch, long received, long confirmed, long highestSent, long last, Iterable<byte[]> records) {
+        if (retiring) return retireAsync();
+        if (revision < 0 || welcome == null) return CompletableFuture.completedFuture(null);
         var bytes = new ByteArrayOutputStream();
         try (var out = new DataOutputStream(bytes)) {
             out.writeInt(FORMAT);
@@ -172,11 +176,14 @@ public final class SessionCheckpoint {
             }
             for (byte[] record : records) put(out, record);
             if (bytes.size() > limits.maxJournalBytes()) throw new ConnectionLostException("PRS1 checkpoint budget exhausted.");
-            if (!store.compareAndSet(key, revision, System.currentTimeMillis() + limits.window().toMillis(), bytes.toByteArray())) {
-                revision = -1;
-                throw new ConnectionLostException("PRS1 ownership lost.");
-            }
-            revision++;
+            return store.compareAndSetAsync(key, revision, System.currentTimeMillis() + limits.window().toMillis(),
+                bytes.toByteArray()).thenAccept(committed -> {
+                    if (!committed) {
+                        revision = -1;
+                        throw new ConnectionLostException("PRS1 ownership lost.");
+                    }
+                    revision++;
+                });
         } catch (IOException error) { throw new UncheckedIOException(error); }
     }
 
@@ -186,9 +193,11 @@ public final class SessionCheckpoint {
         return snapshot != null && snapshot.revision() == revision;
     }
 
-    public void retire() {
-        if (revision > 0) store.compareAndSet(key, revision, 0, null);
+    public CompletionStage<Void> retireAsync() {
+        long expected = revision;
         revision = -1;
+        if (expected <= 0) return CompletableFuture.completedFuture(null);
+        return store.compareAndSetAsync(key, expected, 0, null).thenAccept(ignored -> {});
     }
 
     public boolean load(long attempt, long ack) {

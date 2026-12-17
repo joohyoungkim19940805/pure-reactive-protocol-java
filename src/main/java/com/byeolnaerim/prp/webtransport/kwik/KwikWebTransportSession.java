@@ -23,7 +23,7 @@ import java.util.function.Consumer;
 import tech.kwik.flupke.HttpStream;
 
 final class KwikWebTransportSession implements WebTransportSession {
-    private static final long MAX_CAPSULE_BYTES = 1024 * 1024L;
+    static final long MAX_CAPSULE_BYTES = 1024 * 1024L;
 
     private final long sessionId;
     private final String path;
@@ -147,6 +147,8 @@ final class KwikWebTransportSession implements WebTransportSession {
             }
         });
     }
+
+    void peerClosed(boolean malformed) { close(true, malformed); }
 
     void monitorConnectStream() {
         boolean malformedClose = false;

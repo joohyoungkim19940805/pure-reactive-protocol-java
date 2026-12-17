@@ -35,11 +35,13 @@ Kwik is excluded. Avoid adding a second copy of the Kwik classes.
 
 The vendored CID manager returns length zero for a peer that negotiated an empty
 connection ID. Datagram limits and dispatch use Kwik's public methods directly.
-The server receive loop, sender loop and serial callback worker use Java virtual
-threads. Handshake, close, idle and loss-detection timers share 2 to 16 serial
-queues per class loader, sized by available processors. Shutdown cancels only
-the owning connection's work. The server socket and shared dispatch still use
-platform threads.
+Server packet processing and sending share 2 to 16 single-threaded event loops per
+class loader. Each connection stays on one loop. The receive queue drops excess
+UDP datagrams at 1,024 pending entries and the sender yields after 32 datagrams.
+Handshake, close, idle and loss timers use separate shared queues. Serial callbacks
+use a virtual thread only while draining work. The WebTransport stream prefix,
+CONNECT capsule and application readers use one-shot readiness on vendored Kwik.
+Blocking output and application callbacks can still use virtual threads.
 
 The server advertises the HTTP/3 WebTransport settings for draft-17 and draft-16
 alongside the legacy browser settings. Its QUIC connector accepts both v1 and v2,

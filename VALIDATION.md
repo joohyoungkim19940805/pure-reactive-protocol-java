@@ -1,5 +1,16 @@
 # PRP Java SDK validation
 
+## 2026-12-17 · Shared server loops and durable checkpoints
+
+Run the build below. ConnectionLoopTest exercises ordered scheduling for 3,000
+connections and independent callbacks. StreamReadinessTest covers out-of-order
+input, FIN and abort. KwikConnectReaderTest covers split capsules and invalid
+close payloads. StreamLifecycleConcurrencyTest delays 20 commits while another
+session completes its handshake. FileResumeStoreTest covers legacy migration,
+cross-instance revision checks, interrupted tails and queued writes. See the
+[lab comparison](https://github.com/joohyoungkim19940805/prp-lab/blob/master/EVENT-LOOP-CAPACITY.md)
+for the three carrier profiles, host conditions and measurement limits.
+
 ## 2026-12-17 · Vendored Kwik 0.12.5
 
 The current carrier lives in this repository. Earlier entries refer to the

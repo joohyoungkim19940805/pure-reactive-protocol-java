@@ -55,10 +55,9 @@ import java.util.Arrays;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Optional;
-import java.util.concurrent.TimeUnit;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.locks.Condition;
-import java.util.concurrent.locks.ReentrantLock;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.stream.Collectors;
@@ -99,15 +98,13 @@ public class SenderImpl implements Sender, CongestionControlEventListener {
     private final GlobalAckGenerator globalAckGenerator;
     private final RecoveryManager recoveryManager;
     private final IdleTimer idleTimer;
-    private final Thread senderThread;
+    private final AtomicBoolean enqueued = new AtomicBoolean();
+    private ScheduledFuture<?> delayed;
+    private volatile boolean started;
+    private volatile boolean finished;
     private final boolean[] discardedSpaces = new boolean[PnSpace.values().length];
     private ConnectionSecrets connectionSecrets;
-    private final ReentrantLock signalLock = new ReentrantLock();
-    private final Condition condition = signalLock.newCondition();
-    private boolean signalled;
 
-    // Using thread-confinement strategy for concurrency control: only the sender thread created in this class accesses these members
-    private volatile boolean running;
     private volatile boolean stopping;
     private volatile boolean stopped;
     private volatile int receiverMaxAckDelay;
@@ -158,7 +155,6 @@ public class SenderImpl implements Sender, CongestionControlEventListener {
 
         idleTimer = connection.getIdleTimer();
 
-        senderThread = Thread.ofVirtual().name("sender" + (!id.isBlank()? "-" + id: "")).unstarted(this::sendLoop);
 
         String paddingPatternProp = System.getProperty("tech.kwik.padding-pattern");
         if (paddingPatternProp != null && !paddingPatternProp.isEmpty()) {
@@ -174,7 +170,8 @@ public class SenderImpl implements Sender, CongestionControlEventListener {
 
     public void start(ConnectionSecrets secrets) {
         connectionSecrets = secrets;
-        senderThread.start();
+        started = true;
+        wakeUpSenderLoop();
     }
 
     @Override
@@ -217,14 +214,7 @@ public class SenderImpl implements Sender, CongestionControlEventListener {
     @Override
     public void sendAck(PnSpace pnSpace, int maxDelay) {
         sendRequestQueue[pnSpace.relatedEncryptionLevel().ordinal()].addAckRequest(maxDelay);
-        if (maxDelay > 0) {
-            // Now, the sender loop must use a different wait-period, to ensure it wakes up when the delayed ack
-            // must be sent.
-            // However, given the current implementation of packetProcessed (i.e. it always wakes up the sender loop),
-            // it is not necessary to do this with a ...
-            // senderThread.interrupt
-            // ... because packetProcessed will ensure the new period is computed.
-        }
+        // packetProcessed() schedules the send after all frames have been handled.
     }
 
     @Override
@@ -299,7 +289,7 @@ public class SenderImpl implements Sender, CongestionControlEventListener {
 
         shutdownHook = postShutdownAction;
         stopping = true;
-        senderThread.interrupt();
+        wakeUpSenderLoop();
     }
 
     @Override
@@ -311,76 +301,49 @@ public class SenderImpl implements Sender, CongestionControlEventListener {
         wakeUpSenderLoop();
     }
 
-    private void sendLoop() {
-        try {
-            running = true;
-            while (running) {
-                doLoopIteration();
-            }
-        }
-        catch (Throwable fatalError) {
-            if (running) {
-                log.error("Sender thread aborted with exception", fatalError);
-                connection.abortConnection(fatalError);
-            }
-            else {
-                log.warn("Ignoring " + fatalError + " because sender is shutting down.");
-            }
-        }
-        if (shutdownHook != null) {
-            shutdownHook.run();
-        }
-    }
-
-    void doLoopIteration() throws IOException {
-        // Condition.await also releases the carrier on Java 21.
-        signalLock.lock();
-        try {
-            if (!signalled) {
-                long timeout = determineMaximumWaitTime();
-                if (timeout > 0) condition.await(timeout, TimeUnit.MILLISECONDS);
-            }
-            signalled = false;
-        } catch (InterruptedException e) {
-            log.debug("Sender thread is interrupted; probably shutting down? " + running);
-        } finally {
-            signalLock.unlock();
-        }
-
-        // Determine whether this loop must be ended _before_ composing packets, to avoid race conditions with
-        // items being queued just after the packet assembler (for that level) has executed.
-        if (stopping) {
-            running = false;
-        }
-
-        sendIfAny();
-    }
-
-    void sendIfAny() throws IOException {
-        AssembledDatagram assembled;
-        do {
-            assembled = assemblePacket();
-            if (!assembled.isEmpty()) {
-                send(assembled);
-            }
-        }
-        while (!assembled.isEmpty());
-    }
-
     private void wakeUpSenderLoop() {
-        signalLock.lock();
+        if (started && !finished && enqueued.compareAndSet(false, true))
+            connection.ioLoop().execute(this::sendReady);
+    }
+
+    // Always serialized with server input, including the complete buffered ClientHello.
+    // An early ACK must not race the negotiated version and initial-key switch.
+    private void sendReady() {
+        enqueued.set(false);
+        if (finished) return;
+        if (delayed != null) {
+            delayed.cancel(false);
+            delayed = null;
+        }
+        boolean last = stopping;
         try {
-            signalled = true;
-            condition.signal();
+            for (int i = 0; ; i++) {
+                AssembledDatagram datagram = assemblePacket();
+                if (datagram.isEmpty()) break;
+                send(datagram);
+                if (!last && i == 31) {
+                    wakeUpSenderLoop();
+                    return;
+                }
+            }
+            if (!last && !enqueued.get()) {
+                long delay = determineMaximumWaitTime();
+                if (delay == 0) wakeUpSenderLoop();
+                else if (delay > 0) delayed = connection.ioLoop().schedule(this::wakeUpSenderLoop, delay);
+            }
+        } catch (Throwable error) {
+            if (!last) {
+                log.error("Sender aborted with exception", error);
+                connection.abortConnection(error);
+            }
         } finally {
-            signalLock.unlock();
+            if (last) {
+                finished = true;
+                if (shutdownHook != null) shutdownHook.run();
+            }
         }
     }
 
-    /**
-     * Determines the maximum wait (sleep) time before the sender must check again if there is something to send.
-     * @return
-     */
     long determineMaximumWaitTime() {
         Optional<Instant> nextDelayedSendTime = packetAssembler.nextDelayedSendTime();
         if (nextDelayedSendTime.isPresent()) {
@@ -406,10 +369,8 @@ public class SenderImpl implements Sender, CongestionControlEventListener {
             }
         }
 
-        // No timeout needed, just wait for next action. In theory, infinity should be returned.
-        // However, in order to somewhat forgiving for bugs that would lead to deadlocking the sender, use a
-        // value that will keep the connection going, but also indicates there is something wrong.
-        return 5000;
+        // No pending ACK. The next explicit signal schedules work.
+        return -1;
     }
 
     void send(AssembledDatagram assembledDatagram) throws IOException {

@@ -2,7 +2,7 @@ package com.byeolnaerim.prp.transport;
 
 /**
  * Atomic storage shared by trusted PRS1 acceptors. Keys are SHA-256 digests.
- * Calls run on virtual threads, never on carrier callbacks. Reject expired
+ * Synchronous calls run off the transport loop. Reject expired
  * revisions even if physical garbage collection has not run yet.
  */
 public interface ResumeStore {
@@ -16,4 +16,12 @@ public interface ResumeStore {
      * Store revision + 1 on success. A null payload retires the key.
      */
     boolean compareAndSet(String key, long revision, long expiresAtMillis, byte[] bytes);
+
+    /** Enqueue without blocking the caller. Complete only after durable commit or rejection.
+     * The payload remains immutable through completion. */
+    default java.util.concurrent.CompletionStage<Boolean> compareAndSetAsync(
+            String key, long revision, long expiresAtMillis, byte[] bytes) {
+        return com.byeolnaerim.prp.internal.CheckpointIO.submit(
+            () -> compareAndSet(key, revision, expiresAtMillis, bytes));
+    }
 }

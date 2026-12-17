@@ -28,20 +28,16 @@ import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
 import java.time.Instant;
 import java.util.List;
-import java.util.concurrent.BlockingQueue;
-import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
-/**
- * Proxy for server connection that ensures that all processing of received datagrams is executed on a separate thread.
- * This implementation creates a new thread for each connection, so the methods that execute as part of processing
- * received datagrams can use thread-confinement strategy for concurrency control.
- */
+/** Serial packet processing on a shared connection loop. */
 public class ServerConnectionThread implements ServerConnectionProxy {
 
     private final ServerConnectionImpl serverConnection;
-    private final BlockingQueue<ReceivedDatagram> queue;
-    private final Thread connectionReceiverThread;
+    private final AtomicInteger pending = new AtomicInteger();
+    private volatile boolean disposed;
+    private DatagramFilter datagramProcessingChain;
     private final List<InitialPacket> firstInitialPackets;
     private final ByteBuffer data;
     private final PacketMetaData firstInitialPacketMetaData;
@@ -55,10 +51,7 @@ public class ServerConnectionThread implements ServerConnectionProxy {
         this.firstInitialPacketMetaData = initialPacketMetaData;
         this.log = log;
 
-        queue = new LinkedBlockingQueue<>();
-        String threadId = "receiver-" + Bytes.bytesToHex(serverConnection.getOriginalDestinationConnectionId());
-        connectionReceiverThread = Thread.ofVirtual().name(threadId).unstarted(this::process);
-        connectionReceiverThread.start();
+        serverConnection.ioLoop().execute(this::process);
     }
 
     @Override
@@ -68,7 +61,25 @@ public class ServerConnectionThread implements ServerConnectionProxy {
 
     @Override
     public void parsePackets(int datagramNumber, Instant timeReceived, ByteBuffer data, InetSocketAddress sourceAddress) {
-        queue.add(new ReceivedDatagram(datagramNumber, timeReceived, data, sourceAddress));
+        if (disposed) return;
+        // Loss is recoverable at the QUIC layer. Limit retained datagrams per busy peer.
+        if (pending.incrementAndGet() > 1024) {
+            pending.decrementAndGet();
+            return;
+        }
+        serverConnection.ioLoop().execute(() -> {
+            pending.decrementAndGet();
+            if (disposed) return;
+            try {
+                datagramProcessingChain.processDatagram(data, new PacketMetaData(timeReceived, sourceAddress, datagramNumber, data.limit()));
+            } catch (TransportError error) {
+                disposed = true;
+                serverConnection.connectionError(error);
+            } catch (Throwable error) {
+                disposed = true;
+                serverConnection.abortConnection(error);
+            }
+        });
     }
 
     @Override
@@ -83,17 +94,18 @@ public class ServerConnectionThread implements ServerConnectionProxy {
 
     @Override
     public void dispose() {
-        connectionReceiverThread.interrupt();
+        disposed = true;
     }
 
     private void process() {
+        if (disposed) return;
         try {
             for (InitialPacket firstInitialPacket : firstInitialPackets) {
                 serverConnection.getPacketProcessorChain().processPacket(firstInitialPacket, firstInitialPacketMetaData);
             }
 
             PacketParser parser = serverConnection.createParser();
-            DatagramFilter datagramProcessingChain = wrapWithFilters(parser, serverConnection::increaseAntiAmplificationLimit, serverConnection::datagramProcessed);
+            datagramProcessingChain = wrapWithFilters(parser, serverConnection::increaseAntiAmplificationLimit, serverConnection::datagramProcessed);
 
             if (data.hasRemaining()) {
                 // While processing the first initial packet, the anti amplification limit was already increased with the
@@ -103,28 +115,11 @@ public class ServerConnectionThread implements ServerConnectionProxy {
                 datagramProcessingChain.processDatagram(data.slice(), firstInitialPacketMetaData);
             }
 
-            while (! connectionReceiverThread.isInterrupted()) {
-                ReceivedDatagram datagram = queue.take();
-                PacketMetaData metaData = new PacketMetaData(datagram.timeReceived, datagram.sourceAddress, datagram.datagramNumber, datagram.size);
-                datagramProcessingChain.processDatagram(datagram.data, metaData);
-            }
-        }
-        catch (TransportError error) {
-            // https://www.rfc-editor.org/rfc/rfc9000.html#section-11.1
-            // "Connection Errors
-            //  Errors that result in the connection being unusable, such as an obvious violation of protocol semantics
-            //  or corruption of state that affects an entire connection, MUST be signaled using a CONNECTION_CLOSE frame"
-            // https://www.rfc-editor.org/rfc/rfc9000.html#section-20.1
-            // "Transport Error Codes
-            //  This section lists the defined QUIC transport error codes that can be used in a CONNECTION_CLOSE frame
-            //  with a type of 0x1c. These errors apply to the entire connection."
+        } catch (TransportError error) {
+            disposed = true;
             serverConnection.connectionError(error);
-        }
-        catch (InterruptedException e) {
-            // Terminate process and thread, see dispose() method
-        }
-        catch (Throwable error) {
-            // Of course, this should never happen. But if it does, there is no point in going on with this connection.
+        } catch (Throwable error) {
+            disposed = true;
             serverConnection.abortConnection(error);
         }
     }
@@ -145,20 +140,4 @@ public class ServerConnectionThread implements ServerConnectionProxy {
                                                         new DatagramParserFilter(parser))))));
     }
 
-    static class ReceivedDatagram {
-
-        final int datagramNumber;
-        final Instant timeReceived;
-        final ByteBuffer data;
-        final InetSocketAddress sourceAddress;
-        final int size;
-
-        public ReceivedDatagram(int datagramNumber, Instant timeReceived, ByteBuffer data, InetSocketAddress sourceAddress) {
-            this.datagramNumber = datagramNumber;
-            this.timeReceived = timeReceived;
-            this.data = data;
-            this.sourceAddress = sourceAddress;
-            this.size = data.limit();
-        }
-    }
 }

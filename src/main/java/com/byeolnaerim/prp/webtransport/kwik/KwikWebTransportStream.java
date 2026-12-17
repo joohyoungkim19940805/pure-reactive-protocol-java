@@ -203,6 +203,12 @@ final class KwikWebTransportStream implements WebTransportStream {
 
     private void startReading() {
         if (!reading.compareAndSet(false, true) || terminal.get()) return;
+        // The association header is consumed exactly, without pushback on WebTransport streams.
+        if (stream.getInputStream() instanceof tech.kwik.core.stream.ReadableStream source) {
+            source.whenReadable(executor, () -> drainReadable(source));
+            return;
+        }
+        // Other QuicStream providers expose the legacy stream API only.
         executor.execute(() -> {
             byte[] buffer = new byte[READ_BUFFER_BYTES];
             try {
@@ -219,6 +225,22 @@ final class KwikWebTransportStream implements WebTransportStream {
                 if (!terminal.get()) fail(error);
             }
         });
+    }
+
+    private void drainReadable(tech.kwik.core.stream.ReadableStream source) {
+        if (terminal.get()) return;
+        try {
+            byte[] buffer = new byte[READ_BUFFER_BYTES];
+            for (int i = 0; i < 16 && !terminal.get(); i++) {
+                int count = source.poll(buffer);
+                if (count < 0) { completeFromPeer(); return; }
+                if (count == 0) break;
+                dataHandler.accept(Arrays.copyOf(buffer, count));
+            }
+            if (!terminal.get()) source.whenReadable(executor, () -> drainReadable(source));
+        } catch (Throwable error) {
+            if (!terminal.get()) fail(error);
+        }
     }
 
     private void completeFromPeer() {

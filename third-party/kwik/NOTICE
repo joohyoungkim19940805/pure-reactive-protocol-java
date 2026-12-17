@@ -8,9 +8,12 @@ You may modify and replace Kwik and reverse engineer for debugging those
 modifications. No registration, third-party publication or signing is needed.
 
 PRP contributors modified Kwik on 2026-12-17. The connection ID manager
-handles zero-length peer CIDs. Sender and server receive loops use virtual
-threads. A ReentrantLock condition supports waiting on Java 21. Per-connection
-callbacks remain serial on a virtual thread. Bounded shared timers run
+handles zero-length peer CIDs. ConnectionLoop serializes packet processing
+and sender wakeups on shared threads. The initial send budget is installed
+before dispatch. Virtual threads drain active serial callback queues.
+StreamInputStreamImpl implements the added ReadableStream contract for
+one-shot readiness and nonblocking polling. Replacements should retain this
+interface or adapt the PRP reader. Bounded shared timers run
 idle checks, loss detection and handshake/close deadlines. Recovery probes
 run serially per connection on virtual threads so waiting between probe
 packets does not stall timers for unrelated connections. Connection

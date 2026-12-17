@@ -8,6 +8,7 @@ import com.byeolnaerim.prp.SessionState;
 import com.byeolnaerim.prp.StreamMessage;
 import com.byeolnaerim.prp.StreamAcceptor;
 import com.byeolnaerim.prp.transport.FileResumeStore;
+import com.byeolnaerim.prp.transport.ResumeStore;
 import com.byeolnaerim.prp.core.LivenessOptions;
 import com.byeolnaerim.prp.core.ProtocolLimits;
 import com.byeolnaerim.prp.core.PrpRuntime;
@@ -35,6 +36,49 @@ import java.util.concurrent.locks.LockSupport;
 import org.junit.jupiter.api.Test;
 
 class StreamLifecycleConcurrencyTest {
+    @Test
+    void delayedCheckpointsHoldWelcomeWithoutBlockingOtherSessions() throws Exception {
+        var release = new CompletableFuture<Boolean>();
+        var queued = new CountDownLatch(20);
+        ResumeStore store = new ResumeStore() {
+            @Override public Snapshot load(String key, int max) { throw new AssertionError(); }
+            @Override public boolean compareAndSet(String key, long rev, long expiry, byte[] payload) {
+                throw new AssertionError("synchronous save");
+            }
+            @Override public CompletionStage<Boolean> compareAndSetAsync(String key, long rev, long expiry, byte[] payload) {
+                if (queued.getCount() == 0) return CompletableFuture.completedFuture(true);
+                queued.countDown();
+                return release;
+            }
+        };
+        StreamAcceptor rebind = new StreamAcceptor() {
+            public boolean accepts(ReactiveSession session, ReactiveStream stream) { return false; }
+            public CompletionStage<Void> handle(ReactiveSession session, ReactiveStream stream) {
+                throw new AssertionError();
+            }
+        };
+        var runtime = PrpRuntime.builder().build();
+        try (var registry = new ResumableTransport.Registry(21, ResumableTransport.Limits.DEFAULT, store, rebind)) {
+            ReactiveTransport dial = new ReactiveTransport() {
+                public String id() { return "slow-store"; }
+                public CompletionStage<TransportConnection> connect() {
+                    var pair = MemoryTransport.pair();
+                    registry.accept(pair.right(), "user").thenAccept(fresh -> fresh.ifPresent(runtime::accept));
+                    return pair.left().connect();
+                }
+            };
+            var blocked = new java.util.ArrayList<CompletableFuture<ReactiveSession>>();
+            for (int i = 0; i < 20; i++)
+                blocked.add(runtime.connect(new ResumableTransport(dial)).toCompletableFuture());
+            assertTrue(queued.await(3, TimeUnit.SECONDS));
+            var other = runtime.connect(new ResumableTransport(dial)).toCompletableFuture().get(2, TimeUnit.SECONDS);
+            assertTrue(blocked.stream().noneMatch(CompletableFuture::isDone));
+            release.complete(true);
+            for (var pending : blocked) pending.get(3, TimeUnit.SECONDS).close();
+            other.close();
+        } finally { release.complete(false); }
+    }
+
     @Test
     void resumeRetainsBothStreamHalvesAndReplaysTheUnsentFrameOnlyOnce() throws Exception {
         try (var registry = new ResumableTransport.Registry(1, ResumableTransport.Limits.DEFAULT)) {

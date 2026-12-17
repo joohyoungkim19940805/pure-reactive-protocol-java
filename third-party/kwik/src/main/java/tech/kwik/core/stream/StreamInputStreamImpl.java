@@ -16,6 +16,7 @@
  * You should have received a copy of the GNU Lesser General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  */
+// Modified 2026-12-17 by PRP contributors. See third-party/kwik/NOTICE.
 package tech.kwik.core.stream;
 
 import tech.kwik.core.StreamClosedException;
@@ -39,7 +40,53 @@ import static tech.kwik.core.QuicConstants.TransportErrorCode.FRAME_ENCODING_ERR
 /**
  * Input stream for reading data received by the QUIC stream.
  */
-class StreamInputStreamImpl extends StreamInputStream {
+class StreamInputStreamImpl extends StreamInputStream implements ReadableStream {
+    private Runnable readable;
+    private java.util.concurrent.Executor readerExecutor;
+
+    @Override public void whenReadable(java.util.concurrent.Executor executor, Runnable continuation) {
+        synchronized (addMonitor) {
+            if (readable != null) throw new IllegalStateException("Stream already has a waiting reader");
+            readerExecutor = executor;
+            readable = continuation;
+            signalReadable();
+        }
+    }
+
+    private void signalReadable() {
+        if (readable != null && (aborted || closed || reset || receiveBuffer.bytesAvailable() > 0 || receiveBuffer.allRead())) {
+            var task = readable;
+            var executor = readerExecutor;
+            readable = null;
+            readerExecutor = null;
+            try {
+                executor.execute(task);
+            } catch (java.util.concurrent.RejectedExecutionException stopped) {
+                if (!closed && !aborted && !reset) throw stopped;
+            }
+        }
+    }
+
+    @Override public int poll(byte[] buffer) throws IOException {
+        synchronized (addMonitor) {
+            if (aborted || closed || reset) throw new StreamClosedException("QUIC stream ended");
+            return consume(ByteBuffer.wrap(buffer));
+        }
+    }
+
+    private int consume(ByteBuffer target) {
+        int bytesRead = receiveBuffer.read(target);
+        if (bytesRead > 0) {
+            updateAllowedFlowControl(bytesRead);
+            if (resetAt && !reset && receiveBuffer.readOffset() >= resetAtReliableSize) {
+                reset = true;
+                quicStream.inputClosed();
+                receiveBuffer.discardAllData();
+            }
+        } else if (bytesRead < 0) allDataRead();
+        return bytesRead;
+    }
+
 
     protected static long waitForNextFrameTimeout = Long.MAX_VALUE;
 
@@ -114,6 +161,7 @@ class StreamInputStreamImpl extends StreamInputStream {
                 long largestOffsetIncrease = Long.max(0, frame.getUpToOffset() - largestOffsetReceived);
                 largestOffsetReceived = Long.max(largestOffsetReceived, frame.getUpToOffset());
                 addMonitor.notifyAll();
+                signalReadable();
                 return largestOffsetIncrease;
             }
         }
@@ -177,22 +225,8 @@ class StreamInputStreamImpl extends StreamInputStream {
                 }
 
                 synchronized (addMonitor) {
-                    int bytesRead = receiveBuffer.read(ByteBuffer.wrap(buffer, offset, len));
-                    if (bytesRead > 0) {
-                        updateAllowedFlowControl(bytesRead);
-                        if (resetAt && !reset && receiveBuffer.readOffset() >= resetAtReliableSize) {
-                            // All reliable data has been delivered; now signal the reset.
-                            reset = true;
-                            quicStream.inputClosed();
-                            receiveBuffer.discardAllData();
-                        }
-                        return bytesRead;
-                    }
-                    else if (bytesRead < 0) {
-                        // End of stream
-                        allDataRead();
-                        return -1;
-                    }
+                    int bytesRead = consume(ByteBuffer.wrap(buffer, offset, len));
+                    if (bytesRead != 0) return bytesRead;
 
                     // Nothing read: block until bytes can be read, read timeout or abort
                     try {
@@ -369,6 +403,7 @@ class StreamInputStreamImpl extends StreamInputStream {
     }
 
     private void interruptBlockingReader() {
+        synchronized (addMonitor) { signalReadable(); }
         Thread blockingReader = blockingReaderThread;
         if (blockingReader != null) {
             blockingReader.interrupt();

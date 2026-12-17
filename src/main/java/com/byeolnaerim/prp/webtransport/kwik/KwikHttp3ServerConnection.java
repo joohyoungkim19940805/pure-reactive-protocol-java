@@ -18,6 +18,11 @@ import java.util.Map;
 final class KwikHttp3ServerConnection extends Http3ServerConnectionImpl {
     private volatile Consumer<KwikIncomingWebTransportStream> webTransportStreamHandler;
     private final ExecutorService callbackExecutor;
+    private final Map<Long, tech.kwik.core.stream.ReadableStream> requests = new java.util.concurrent.ConcurrentHashMap<>();
+
+    tech.kwik.core.stream.ReadableStream connectInput(long streamId) {
+        return requests.get(streamId);
+    }
 
     KwikHttp3ServerConnection(
         QuicConnection quicConnection,
@@ -66,75 +71,97 @@ final class KwikHttp3ServerConnection extends Http3ServerConnectionImpl {
 
 
     @Override
-    protected void handleBidirectionalStream(QuicStream quicStream) {
-        Consumer<KwikIncomingWebTransportStream> handler = webTransportStreamHandler;
-        if (handler == null) {
-            super.handleBidirectionalStream(quicStream);
-            return;
-        }
-
-        PushbackInputStream input = new PushbackInputStream(quicStream.getInputStream(), 16);
-        try {
-            KwikWebTransportProtocol.VarInt signal = KwikWebTransportProtocol.readVarInt(input);
-            if (signal.value() != KwikWebTransportProtocol.BIDIRECTIONAL_STREAM_SIGNAL) {
-                input.unread(signal.encoded());
-                super.handleBidirectionalStream(withInput(quicStream, new ExtensionFrameInput(input)));
-                return;
-            }
-            KwikWebTransportProtocol.VarInt sessionId = KwikWebTransportProtocol.readVarInt(input);
-            if (!KwikWebTransportProtocol.isClientInitiatedBidirectionalStreamId(sessionId.value())) {
-                closeConnection(KwikWebTransportProtocol.H3_ID_ERROR, "Invalid WebTransport session ID");
-                return;
-            }
-            if (!peerNegotiatedSupportedWebTransport()) {
-                closeConnection(KwikWebTransportProtocol.WT_REQUIREMENTS_NOT_MET, "WebTransport requirements not met");
-                return;
-            }
-            handler.accept(new KwikIncomingWebTransportStream(
-                sessionId.value(),
-                quicStream,
-                input,
-                true
-            ));
-        } catch (Throwable error) {
-            rejectMalformed(quicStream, error);
-        }
+    protected void handleBidirectionalStream(QuicStream stream) {
+        associate(stream, true);
     }
 
     @Override
-    protected void handleUnidirectionalStream(QuicStream quicStream) {
-        Consumer<KwikIncomingWebTransportStream> handler = webTransportStreamHandler;
+    protected void handleUnidirectionalStream(QuicStream stream) {
+        associate(stream, false);
+    }
+
+    private void associate(QuicStream stream, boolean bidi) {
+        var handler = webTransportStreamHandler;
         if (handler == null) {
-            super.handleUnidirectionalStream(quicStream);
+            if (bidi) super.handleBidirectionalStream(stream);
+            else super.handleUnidirectionalStream(stream);
             return;
         }
-
-        PushbackInputStream input = new PushbackInputStream(quicStream.getInputStream(), 16);
-        try {
-            KwikWebTransportProtocol.VarInt streamType = KwikWebTransportProtocol.readVarInt(input);
-            if (streamType.value() != KwikWebTransportProtocol.UNIDIRECTIONAL_STREAM_TYPE) {
-                input.unread(streamType.encoded());
-                super.handleUnidirectionalStream(withInput(quicStream, input));
-                return;
-            }
-            KwikWebTransportProtocol.VarInt sessionId = KwikWebTransportProtocol.readVarInt(input);
-            if (!KwikWebTransportProtocol.isClientInitiatedBidirectionalStreamId(sessionId.value())) {
-                closeConnection(KwikWebTransportProtocol.H3_ID_ERROR, "Invalid WebTransport session ID");
-                return;
-            }
-            if (!peerNegotiatedSupportedWebTransport()) {
-                closeConnection(KwikWebTransportProtocol.WT_REQUIREMENTS_NOT_MET, "WebTransport requirements not met");
-                return;
-            }
-            handler.accept(new KwikIncomingWebTransportStream(
-                sessionId.value(),
-                quicStream,
-                input,
-                false
-            ));
-        } catch (Throwable error) {
-            rejectMalformed(quicStream, error);
+        var input = stream.getInputStream();
+        long signal = bidi ? KwikWebTransportProtocol.BIDIRECTIONAL_STREAM_SIGNAL
+                           : KwikWebTransportProtocol.UNIDIRECTIONAL_STREAM_TYPE;
+        var pushed = new PushbackInputStream(input, 16);
+        if (input instanceof tech.kwik.core.stream.ReadableStream source) {
+            // Read only the two association varints. A peer sending a partial header
+            // must not hold a worker, and the first payload byte stays in the QUIC buffer.
+            Runnable readHeader = new Runnable() {
+                final byte[] one = new byte[1];
+                final byte[] header = new byte[16];
+                int count, remaining;
+                long value;
+                boolean first = true;
+                @Override public void run() {
+                    try {
+                        while (true) {
+                            int n = source.poll(one);
+                            if (n == 0) { source.whenReadable(callbackExecutor, this); return; }
+                            if (n < 0) throw new java.io.EOFException();
+                            int next = one[0] & 255;
+                            header[count++] = one[0];
+                            if (remaining == 0) {
+                                remaining = 1 << (next >>> 6);
+                                value = next & 63;
+                            } else value = (value << 8) | next;
+                            if (--remaining != 0) continue;
+                            if (!first) {
+                                acceptStream(handler, stream, pushed, bidi, value);
+                                return;
+                            }
+                            if (value != signal) {
+                                pushed.unread(header, 0, count);
+                                httpStream(stream, pushed, bidi, source);
+                                return;
+                            }
+                            first = false;
+                        }
+                    } catch (Throwable error) { rejectMalformed(stream, error); }
+                }
+            };
+            source.whenReadable(callbackExecutor, readHeader);
+        } else {
+            // Compatibility with plain QuicStream implementations.
+            try {
+                var type = KwikWebTransportProtocol.readVarInt(pushed);
+                if (type.value() == signal)
+                    acceptStream(handler, stream, pushed, bidi, KwikWebTransportProtocol.readVarInt(pushed).value());
+                else {
+                    pushed.unread(type.encoded());
+                    httpStream(stream, pushed, bidi, null);
+                }
+            } catch (Throwable error) { rejectMalformed(stream, error); }
         }
+    }
+
+    private void httpStream(QuicStream stream, PushbackInputStream input, boolean bidi,
+                            tech.kwik.core.stream.ReadableStream source) {
+        if (!bidi) {
+            super.handleUnidirectionalStream(withInput(stream, input));
+            return;
+        }
+        long id = stream.getStreamId();
+        if (source != null) requests.put(id, source);
+        try {
+            super.handleBidirectionalStream(withInput(stream, new ExtensionFrameInput(input)));
+        } finally { requests.remove(id); }
+    }
+
+    private void acceptStream(Consumer<KwikIncomingWebTransportStream> handler, QuicStream stream,
+                              InputStream input, boolean bidi, long id) {
+        if (!KwikWebTransportProtocol.isClientInitiatedBidirectionalStreamId(id)) {
+            closeConnection(KwikWebTransportProtocol.H3_ID_ERROR, "Invalid WebTransport session ID");
+        } else if (!peerNegotiatedSupportedWebTransport()) {
+            closeConnection(KwikWebTransportProtocol.WT_REQUIREMENTS_NOT_MET, "WebTransport requirements not met");
+        } else handler.accept(new KwikIncomingWebTransportStream(id, stream, input, bidi));
     }
 
     boolean peerSupportsRequiredTransportParameters() {

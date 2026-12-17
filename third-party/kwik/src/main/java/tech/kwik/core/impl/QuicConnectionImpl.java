@@ -145,6 +145,8 @@ public abstract class QuicConnectionImpl implements QuicConnection, PacketProces
     private volatile ConnectionCloseFrame lastConnectionCloseFrameSent;
     private final ConnectionTimers scheduler;
     private ConnectionListener connectionListener;
+    private final tech.kwik.core.concurrent.ConnectionLoop io = new tech.kwik.core.concurrent.ConnectionLoop();
+    public final tech.kwik.core.concurrent.ConnectionLoop ioLoop() { return io; }
     protected final ExecutorService callbackThread;
 
     // https://datatracker.ietf.org/doc/html/rfc9221  Datagram Extension
@@ -171,10 +173,7 @@ public abstract class QuicConnectionImpl implements QuicConnection, PacketProces
         connectionState = Status.Created;
         closeFramesSendRateLimiter = new ProgressivelyIncreasingRateLimiter();
         scheduler = new ConnectionTimers();
-        ThreadPoolExecutor callbackThreadPoolExecutor = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,
-                new LinkedBlockingQueue<>(), Thread.ofVirtual().name("callbacks-" + id + "-", 0).factory(),
-                new ThreadPoolExecutor.DiscardPolicy());
-        callbackThread = callbackThreadPoolExecutor;
+        callbackThread = new tech.kwik.core.concurrent.ConnectionLoop.Callbacks();
         currentEncryptionLevel = Initial;
     }
 

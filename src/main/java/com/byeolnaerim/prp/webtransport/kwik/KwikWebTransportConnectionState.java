@@ -168,7 +168,9 @@ final class KwikWebTransportConnectionState implements Http3ServerExtension, Aut
                 session.close();
             }
         });
-        executor.execute(session::monitorConnectStream);
+        var source = connection.connectInput(sessionId);
+        if (source == null) executor.execute(session::monitorConnectStream);
+        else new KwikConnectReader(source, executor, session::peerClosed).start();
     }
 
     private void onIncomingDatagram(byte[] raw) {
