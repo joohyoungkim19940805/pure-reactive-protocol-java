@@ -17,6 +17,7 @@ public final class PrpRuntime {
     private final ProtocolLimits limits;
     private final LivenessOptions liveness;
     private final Duration handshakeTimeout;
+    private final Duration closeTimeout;
     private final DatagramOptions datagrams;
     private final List<ProtocolExtension> extensions;
     private final List<CapabilityDescriptor> capabilities;
@@ -28,6 +29,7 @@ public final class PrpRuntime {
         this.limits = builder.limits;
         this.liveness = builder.liveness;
         this.handshakeTimeout = builder.handshakeTimeout;
+        this.closeTimeout = builder.closeTimeout;
         this.datagrams = builder.datagrams;
         this.extensions = List.copyOf(builder.extensions);
         this.streamAcceptors = List.copyOf(builder.streamAcceptors);
@@ -60,6 +62,7 @@ public final class PrpRuntime {
 
     public ProtocolLimits limits() { return limits; }
     public LivenessOptions liveness() { return liveness; }
+    public Duration closeTimeout() { return closeTimeout; }
     public Duration handshakeTimeout() { return handshakeTimeout; }
     public DatagramOptions datagrams() { return datagrams; }
     public List<ProtocolExtension> extensions() { return extensions; }
@@ -79,6 +82,7 @@ public final class PrpRuntime {
     public static final class Builder {
         private ProtocolLimits limits = ProtocolLimits.DEFAULT;
         private LivenessOptions liveness = LivenessOptions.DEFAULT;
+        private Duration closeTimeout = Duration.ofSeconds(1);
         private Duration handshakeTimeout = Duration.ofSeconds(30);
         private DatagramOptions datagrams = DatagramOptions.DEFAULT;
         private boolean compactFrames;
@@ -89,6 +93,11 @@ public final class PrpRuntime {
 
         public Builder limits(ProtocolLimits limits) { this.limits = java.util.Objects.requireNonNull(limits); return this; }
         public Builder liveness(LivenessOptions liveness) { this.liveness = java.util.Objects.requireNonNull(liveness); return this; }
+        public Builder closeTimeout(Duration timeout) {
+            if (timeout == null || timeout.toMillis() <= 0) throw new IllegalArgumentException("closeTimeout must be at least one millisecond.");
+            this.closeTimeout = timeout;
+            return this;
+        }
         public Builder handshakeTimeout(Duration timeout) {
             if (timeout == null || timeout.isZero() || timeout.isNegative()) throw new IllegalArgumentException("handshakeTimeout must be positive.");
             this.handshakeTimeout = timeout;

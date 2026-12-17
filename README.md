@@ -4,6 +4,19 @@ PRP provides a transport-neutral, duplex reactive session API for Java 21 and
 later. The core uses Java `Flow` and `CompletionStage`; Reactor, Spring, RPC,
 WebTransport and other integrations live in separate packages.
 
+For opt-in [PRP/1 recovery](RESUME.md), connect with
+`runtime.connect(new ResumableTransport(carrier))`. On a dedicated endpoint,
+share a `ResumableTransport.Registry` across attachments. Call
+`registry.accept(carrier, authenticatedScope)` and pass only a present
+transport to `runtime.accept`. Close the registry at shutdown.
+
+`PrpRuntime.builder().closeTimeout(duration)` bounds the native CLOSE flush
+(default one second). A pending heartbeat never queues additional probes.
+`WebTransportServer.builder().dedicatedConnections(true)` retires an empty
+HTTP/3 connection after a one-second grace period. Enable this only for a
+dedicated WebTransport service with pooling disabled. The default preserves
+the connection for reuse.
+
 The shared [philosophy](https://github.com/joohyoungkim19940805/pure-reactive-protocol/blob/main/PHILOSOPHY.md),
 [architecture](https://github.com/joohyoungkim19940805/pure-reactive-protocol/blob/main/ARCHITECTURE.md)
 and [protocol](https://github.com/joohyoungkim19940805/pure-reactive-protocol/blob/main/PROTOCOL.md)

@@ -34,6 +34,7 @@ import com.byeolnaerim.prp.error.ProtocolViolationException;
 import com.byeolnaerim.prp.error.StreamClosedException;
 import com.byeolnaerim.prp.transport.LaneRequirements;
 import com.byeolnaerim.prp.transport.ReactiveTransport;
+import com.byeolnaerim.prp.transport.ResumableTransport;
 import com.byeolnaerim.prp.transport.TransportConnection;
 import com.byeolnaerim.prp.transport.TransportLane;
 import java.math.BigInteger;
@@ -50,8 +51,8 @@ import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Flow;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
@@ -64,11 +65,13 @@ public final class ReactiveSessionImpl implements ReactiveSession, SessionIntern
     private static final String SESSION_ID = "prp.session.id";
     private static final String ERROR_CODE = "prp.error.code";
     private static final int MAX_ERROR_REASON_BYTES = 1024;
-    private static final ScheduledExecutorService TIMER = Executors.newSingleThreadScheduledExecutor(r -> {
+    private static final ScheduledThreadPoolExecutor TIMER = new ScheduledThreadPoolExecutor(1, r -> {
         Thread thread = new Thread(r, "prp-java-timer");
         thread.setDaemon(true);
         return thread;
     });
+
+    static { TIMER.setRemoveOnCancelPolicy(true); }
 
     private final PrpRuntime runtime;
     private final BoundedPublisher<ReactiveStream> incomingStreams;
@@ -112,6 +115,8 @@ public final class ReactiveSessionImpl implements ReactiveSession, SessionIntern
     private BigInteger nextProbeId = BigInteger.ONE;
     private volatile java.util.concurrent.ScheduledFuture<?> livenessTask;
     private volatile boolean closing;
+    private final CompletableFuture<Void> closeResult = new CompletableFuture<>();
+    private CompletableFuture<Void> activeWrite;
 
     public ReactiveSessionImpl(PrpRuntime runtime) {
         this.runtime = java.util.Objects.requireNonNull(runtime);
@@ -138,6 +143,15 @@ public final class ReactiveSessionImpl implements ReactiveSession, SessionIntern
 
         connectionStage.thenCompose(nextConnection -> {
             connection = nextConnection;
+            if (nextConnection instanceof ResumableTransport.Recovery recovery) {
+                recovery.listen(paused -> {
+                    synchronized (ReactiveSessionImpl.this) {
+                        recovering = paused;
+                        if (!paused) lastInboundNanos = System.nanoTime();
+                        if (state == SessionState.READY) transition(SessionState.READY);
+                    }
+                });
+            }
             nextConnection.closed().whenComplete((event, error) -> {
                 if (state == SessionState.CLOSED || closing) return;
                 detach(error == null ? new ConnectionLostException("Physical transport closed: " + (event == null ? "closed" : event.reason())) : Stages.unwrap(error));
@@ -168,17 +182,17 @@ public final class ReactiveSessionImpl implements ReactiveSession, SessionIntern
             }
         });
 
-        TIMER.schedule(() -> {
-            if (ready.isDone()) return;
+        var handshake = TIMER.schedule(() -> {
             PrpException error = new PrpException("PRP session negotiation exceeded " + runtime.handshakeTimeout().toMillis() + "ms.", "HANDSHAKE_TIMEOUT");
-            ready.completeExceptionally(error);
-            detach(error);
+            if (ready.completeExceptionally(error)) detach(error);
         }, runtime.handshakeTimeout().toMillis(), TimeUnit.MILLISECONDS);
+        ready.whenComplete((session, error) -> handshake.cancel(false));
 
         return ready;
     }
 
-    @Override public SessionState state() { return state; }
+    private volatile boolean recovering;
+    @Override public SessionState state() { return recovering && state == SessionState.READY ? SessionState.RESUMING : state; }
     @Override public String sessionId() { return sessionId; }
     @Override public Flow.Publisher<SessionSignal> signals() { return incomingSignals; }
     @Override public Flow.Publisher<SessionDatagram> datagrams() { return incomingDatagrams; }
@@ -273,11 +287,20 @@ public final class ReactiveSessionImpl implements ReactiveSession, SessionIntern
     @Override
     public CompletionStage<Void> close(String reason) {
         synchronized (this) {
+            if (closing) return closeResult;
             if (state == SessionState.CLOSED) return Stages.completed();
             closing = true;
+            stopLiveness();
         }
         byte[] payload = reason == null ? new byte[0] : boundedUtf8(reason);
-        return writeTerminal(FrameKind.CLOSE, BigInteger.ZERO, List.of(), payload).handle((ignored, error) -> null).thenCompose(ignored -> finishClosed(reason == null ? "Session closed." : reason));
+        writeTerminal(FrameKind.CLOSE, BigInteger.ZERO, List.of(), payload).handle((ignored, error) -> (Void) null)
+            .toCompletableFuture().completeOnTimeout(null, runtime.closeTimeout().toMillis(), TimeUnit.MILLISECONDS)
+            .thenCompose(ignored -> finishClosed(reason == null ? "Session closed." : reason))
+            .whenComplete((ignored, error) -> {
+                if (error == null) closeResult.complete(null);
+                else closeResult.completeExceptionally(Stages.unwrap(error));
+            });
+        return closeResult;
     }
 
     @Override
@@ -354,7 +377,11 @@ public final class ReactiveSessionImpl implements ReactiveSession, SessionIntern
                 }
             }
         } while (changed);
-        return runtime.capabilities().stream().filter(capability -> available.contains(capability.id())).toList();
+        List<CapabilityDescriptor> descriptors = runtime.capabilities().stream().filter(capability -> available.contains(capability.id())).toList();
+        if (!(connection instanceof ResumableTransport.Recovery)) return descriptors;
+        var resumable = new ArrayList<>(descriptors);
+        resumable.add(CapabilityDescriptor.version1(ResumableTransport.CAPABILITY));
+        return List.copyOf(resumable);
     }
 
     private void subscribeIncoming(TransportLane transportLane) {
@@ -480,6 +507,8 @@ public final class ReactiveSessionImpl implements ReactiveSession, SessionIntern
     }
 
     private void applyPeerLimits() {
+        if (connection instanceof ResumableTransport.Recovery && !negotiated.has(ResumableTransport.CAPABILITY))
+            throw new CapabilityMismatchException("PRS1 requires prp.core.resume v1.");
         NegotiatedCapability limitsCapability = negotiated.get(Capabilities.LIMITS);
         if (limitsCapability == null) throw new CapabilityMismatchException("Required capability was not negotiated: " + Capabilities.LIMITS);
         PeerProtocolLimits remote = Capabilities.decodePeerLimits(limitsCapability.remote().parameters());
@@ -914,10 +943,19 @@ public final class ReactiveSessionImpl implements ReactiveSession, SessionIntern
             }
             catch (Throwable error) { return Stages.failed(error); }
         }
-        CompletionStage<Void> write;
-        try { write = currentLane.write(encoded); }
-        catch (Throwable error) { detach(error); return Stages.failed(error); }
+        CompletableFuture<Void> write = new CompletableFuture<>();
+        synchronized (this) {
+            if (currentLane != lane) return Stages.failed(new ConnectionLostException());
+            activeWrite = write;
+        }
+        try {
+            currentLane.write(encoded).whenComplete((ignored, error) -> {
+                if (error == null) write.complete(null);
+                else write.completeExceptionally(Stages.unwrap(error));
+            });
+        } catch (Throwable error) { write.completeExceptionally(error); }
         return write.handle((ignored, error) -> {
+            synchronized (this) { if (activeWrite == write) activeWrite = null; }
             if (error != null) {
                 Throwable cause = Stages.unwrap(error);
                 ConnectionLostException lost = cause instanceof ConnectionLostException connectionLost ? connectionLost : new ConnectionLostException(cause.getMessage() == null ? "Transport write failed." : cause.getMessage(), cause);
@@ -966,20 +1004,26 @@ public final class ReactiveSessionImpl implements ReactiveSession, SessionIntern
     private void startLiveness() {
         stopLiveness();
         long interval = runtime.liveness().interval().toMillis();
+        AtomicBoolean probePending = new AtomicBoolean();
         livenessTask = TIMER.scheduleWithFixedDelay(() -> {
-            if (state != SessionState.READY) return;
+            if (state != SessionState.READY || closing || recovering) return;
             long silentFor = Duration.ofNanos(System.nanoTime() - lastInboundNanos).toMillis();
             if (silentFor >= runtime.liveness().timeout().toMillis()) {
+                if (connection instanceof ResumableTransport.Recovery recovery) {
+                    recovery.interrupt();
+                    return;
+                }
                 detach(new LivenessTimeoutException("No inbound PRP frame was received for " + silentFor + "ms."));
                 return;
             }
-            if (silentFor >= interval) {
+            if (silentFor >= interval && probePending.compareAndSet(false, true)) {
                 BigInteger probe;
                 synchronized (this) {
                     probe = nextProbeId;
                     nextProbeId = nextProbeId.compareTo(MAX_U64) >= 0 ? BigInteger.ONE : nextProbeId.add(BigInteger.ONE);
                 }
-                writeFrame(FrameKind.PING, BigInteger.ZERO, 0, 0, List.of(), LivenessCodec.encodeProbe(probe), false);
+                writeFrame(FrameKind.PING, BigInteger.ZERO, 0, 0, List.of(), LivenessCodec.encodeProbe(probe), false)
+                    .whenComplete((ignored, error) -> probePending.set(false));
             }
         }, interval, interval, TimeUnit.MILLISECONDS);
     }
@@ -991,6 +1035,7 @@ public final class ReactiveSessionImpl implements ReactiveSession, SessionIntern
     }
 
     private CompletionStage<Void> finishClosed(String reason) {
+        CompletableFuture<Void> pending;
         List<AutoCloseable> disposers;
         TransportLane currentLane;
         TransportLane currentDatagramLane;
@@ -998,6 +1043,7 @@ public final class ReactiveSessionImpl implements ReactiveSession, SessionIntern
         synchronized (this) {
             if (state == SessionState.CLOSED) return Stages.completed();
             stopLiveness();
+            pending = activeWrite;
             StreamClosedException failure = new StreamClosedException(reason);
             for (StreamState stream : new ArrayList<>(streams.values())) cancelStream(stream, failure, false);
             streams.clear();
@@ -1016,6 +1062,7 @@ public final class ReactiveSessionImpl implements ReactiveSession, SessionIntern
             disposers = new ArrayList<>(extensionDisposers);
             extensionDisposers.clear();
         }
+        if (pending != null) pending.completeExceptionally(new StreamClosedException(reason));
         java.util.Collections.reverse(disposers);
         for (AutoCloseable disposer : disposers) try { disposer.close(); } catch (Exception ignored) {}
         CompletionStage<Void> laneClose = currentLane == null ? Stages.completed() : currentLane.close(reason).exceptionally(error -> null);
@@ -1024,6 +1071,7 @@ public final class ReactiveSessionImpl implements ReactiveSession, SessionIntern
     }
 
     private void detach(Throwable error) {
+        CompletableFuture<Void> pending;
         List<AutoCloseable> disposers;
         TransportLane currentLane;
         TransportLane currentDatagramLane;
@@ -1032,6 +1080,7 @@ public final class ReactiveSessionImpl implements ReactiveSession, SessionIntern
             if (state == SessionState.CLOSED || state == SessionState.DETACHED) return;
             stopLiveness();
             Throwable failure = error instanceof PrpException ? error : error == null ? new ConnectionLostException() : new ConnectionLostException(error.getMessage() == null ? "Connection lost." : error.getMessage(), error);
+            pending = activeWrite;
             ready.completeExceptionally(failure);
             for (StreamState stream : new ArrayList<>(streams.values())) cancelStream(stream, failure, false);
             streams.clear();
@@ -1049,6 +1098,7 @@ public final class ReactiveSessionImpl implements ReactiveSession, SessionIntern
             disposers = new ArrayList<>(extensionDisposers);
             extensionDisposers.clear();
         }
+        if (pending != null) pending.completeExceptionally(new ConnectionLostException());
         java.util.Collections.reverse(disposers);
         for (AutoCloseable disposer : disposers) try { disposer.close(); } catch (Exception ignored) {}
         if (currentLane != null) currentLane.close("detached");
@@ -1138,7 +1188,8 @@ public final class ReactiveSessionImpl implements ReactiveSession, SessionIntern
 
     private void transition(SessionState next) {
         state = next;
-        for (Consumer<SessionState> listener : stateListeners) try { listener.accept(next); } catch (Throwable ignored) {}
+        SessionState visible = state();
+        for (Consumer<SessionState> listener : stateListeners) try { listener.accept(visible); } catch (Throwable ignored) {}
     }
 
     private static List<ProtocolAttribute> snapshot(List<ProtocolAttribute> attributes) {

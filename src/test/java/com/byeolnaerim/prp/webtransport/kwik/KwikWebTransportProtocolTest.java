@@ -24,7 +24,7 @@ class KwikWebTransportProtocolTest {
     @Test
     void advertisesAndRecognizesBothModernDraftSettings() {
         try (var executor = Executors.newVirtualThreadPerTaskExecutor();
-             var extensions = new KwikWebTransportExtensionFactory(Map.of(), Set.of(), executor, 1, 1, 1, 1)) {
+             var extensions = new KwikWebTransportExtensionFactory(Map.of(), Set.of(), executor, 1, 1, 1, 1, false)) {
             var advertised = extensions.getExtensionSettings();
             for (long draft : new long[] {0x20b8933bL, 0x2c7cf000L}) {
                 assertEquals(1L, advertised.get(draft));

@@ -15,6 +15,7 @@ final class KwikWebTransportExtensionFactory implements Http3ServerExtensionFact
     private final Set<String> allowedOrigins;
     private final ExecutorService executor;
     private final int maxSessions;
+    private final boolean dedicated;
     private final int maxBidiPerSession;
     private final int maxUniPerSession;
     private final int maxBufferedStreams;
@@ -27,12 +28,14 @@ final class KwikWebTransportExtensionFactory implements Http3ServerExtensionFact
         int maxSessions,
         int maxBidiPerSession,
         int maxUniPerSession,
-        int maxBufferedStreams
+        int maxBufferedStreams,
+        boolean dedicated
     ) {
         this.routes = Map.copyOf(routes);
         this.allowedOrigins = Set.copyOf(allowedOrigins);
         this.executor = Objects.requireNonNull(executor, "executor");
         this.maxSessions = maxSessions;
+        this.dedicated = dedicated;
         this.maxBidiPerSession = maxBidiPerSession;
         this.maxUniPerSession = maxUniPerSession;
         this.maxBufferedStreams = maxBufferedStreams;
@@ -60,6 +63,7 @@ final class KwikWebTransportExtensionFactory implements Http3ServerExtensionFact
                 maxBidiPerSession,
                 maxUniPerSession,
                 maxBufferedStreams,
+                dedicated,
                 () -> states.remove(key)
             );
             key.webTransportStreamHandler(state::onIncomingStream);

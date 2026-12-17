@@ -4,6 +4,7 @@ public enum SessionState {
     IDLE,
     CONNECTING,
     READY,
+    RESUMING,
     DETACHED,
     CLOSED
 }

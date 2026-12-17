@@ -31,6 +31,9 @@ final class KwikWebTransportConnectionState implements Http3ServerExtension, Aut
     private final int maxBufferedStreams;
     private final int maxRememberedClosedSessions;
     private final Runnable onConnectionDisposed;
+    private final boolean dedicated;
+    private long generation;
+    private boolean retiring;
     private final Object stateLock = new Object();
     private final Map<Long, KwikWebTransportSession> sessions = new LinkedHashMap<>();
     private final LinkedHashMap<Long, Boolean> closedSessions = new LinkedHashMap<>();
@@ -48,6 +51,7 @@ final class KwikWebTransportConnectionState implements Http3ServerExtension, Aut
         int maxBidiPerSession,
         int maxUniPerSession,
         int maxBufferedStreams,
+        boolean dedicated,
         Runnable onConnectionDisposed
     ) {
         this.connection = Objects.requireNonNull(connection, "connection");
@@ -60,6 +64,7 @@ final class KwikWebTransportConnectionState implements Http3ServerExtension, Aut
         this.maxBufferedStreams = maxBufferedStreams;
         this.maxRememberedClosedSessions = Math.max(64, maxSessions * 8 + maxBufferedStreams * 2);
         this.onConnectionDisposed = onConnectionDisposed;
+        this.dedicated = dedicated;
         this.connection.webTransportDatagramHandler(this::onIncomingDatagram);
     }
 
@@ -233,7 +238,7 @@ final class KwikWebTransportConnectionState implements Http3ServerExtension, Aut
 
     private boolean reserveSessionSlot() {
         synchronized (stateLock) {
-            if (closed.get() || activeSessionSlots >= maxSessions) return false;
+            if (closed.get() || retiring || activeSessionSlots >= maxSessions) return false;
             activeSessionSlots++;
             return true;
         }
@@ -266,8 +271,21 @@ final class KwikWebTransportConnectionState implements Http3ServerExtension, Aut
             if (activeSessionSlots > 0) activeSessionSlots--;
             rememberClosedSessionLocked(sessionId);
             buffered = removeEarlyStreamsLocked(sessionId);
+            if (dedicated && activeSessionSlots == 0 && !closed.get()) {
+                long ended = ++generation;
+                java.util.concurrent.CompletableFuture.delayedExecutor(1, java.util.concurrent.TimeUnit.SECONDS, executor)
+                    .execute(() -> retireIfEmpty(ended));
+            }
         }
         rejectAll(buffered, KwikWebTransportProtocol.WT_SESSION_GONE);
+    }
+
+    private void retireIfEmpty(long ended) {
+        synchronized (stateLock) {
+            if (closed.get() || generation != ended || activeSessionSlots != 0 || !earlyStreams.isEmpty()) return;
+            retiring = true;
+        }
+        connection.retireDedicatedConnection();
     }
 
     private void rememberClosedSessionLocked(long sessionId) {

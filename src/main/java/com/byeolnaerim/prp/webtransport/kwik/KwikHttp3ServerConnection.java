@@ -145,6 +145,10 @@ final class KwikHttp3ServerConnection extends Http3ServerConnectionImpl {
         return quicConnection.isDatagramExtensionEnabled();
     }
 
+    void retireDedicatedConnection() {
+        closeConnection(0x100L, "WebTransport session finished"); // H3_NO_ERROR
+    }
+
     void closeWebTransportRequirementsNotMet() {
         closeConnection(KwikWebTransportProtocol.WT_REQUIREMENTS_NOT_MET, "WebTransport requirements not met");
     }

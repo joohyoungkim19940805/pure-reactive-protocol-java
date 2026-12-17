@@ -45,6 +45,13 @@ public interface WebTransportServer extends AutoCloseable {
 
         Builder idleTimeout(Duration timeout);
 
+        /** Opt in only for dedicated WebTransport origins with no other HTTP/3 traffic or pooling.
+         * Retire an empty connection one second after its session ends. Disabled by default. */
+        default Builder dedicatedConnections(boolean enabled) {
+            if (enabled) throw new UnsupportedOperationException("Dedicated WebTransport connections are unavailable.");
+            return this;
+        }
+
         Builder maxConnectionBufferBytes(long bytes);
 
         Builder maxStreamBufferBytes(long bytes);

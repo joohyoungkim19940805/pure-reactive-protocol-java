@@ -6,17 +6,20 @@ import com.byeolnaerim.prp.ReactiveSession;
 import com.byeolnaerim.prp.ReactiveStream;
 import com.byeolnaerim.prp.SessionState;
 import com.byeolnaerim.prp.StreamMessage;
+import com.byeolnaerim.prp.core.LivenessOptions;
 import com.byeolnaerim.prp.core.ProtocolLimits;
 import com.byeolnaerim.prp.core.PrpRuntime;
 import com.byeolnaerim.prp.transport.LaneRequirements;
 import com.byeolnaerim.prp.transport.MemoryTransport;
 import com.byeolnaerim.prp.transport.ReactiveTransport;
+import com.byeolnaerim.prp.transport.ResumableTransport;
 import com.byeolnaerim.prp.transport.TransportCloseEvent;
 import com.byeolnaerim.prp.transport.TransportConnection;
 import com.byeolnaerim.prp.transport.TransportDescription;
 import com.byeolnaerim.prp.transport.TransportLane;
 import java.lang.management.ManagementFactory;
 import java.lang.management.ThreadInfo;
+import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
@@ -30,6 +33,95 @@ import java.util.concurrent.locks.LockSupport;
 import org.junit.jupiter.api.Test;
 
 class StreamLifecycleConcurrencyTest {
+    @Test
+    void resumeRetainsBothStreamHalvesAndReplaysTheUnsentFrameOnlyOnce() throws Exception {
+        try (var registry = new ResumableTransport.Registry(1, ResumableTransport.Limits.DEFAULT)) {
+            var runtime = PrpRuntime.builder().compactFrames(true).build();
+            var server = new CompletableFuture<ReactiveSession>();
+            class Dial implements ReactiveTransport {
+                volatile PausingTransport paused;
+                @Override public String id() { return "resume-test"; }
+                @Override public CompletionStage<TransportConnection> connect() {
+                    var pair = MemoryTransport.pair();
+                    registry.accept(pair.right(), "user").thenAccept(fresh ->
+                        fresh.ifPresent(transport -> runtime.accept(transport).thenAccept(server::complete)));
+                    paused = new PausingTransport(pair.left());
+                    return paused.connect();
+                }
+            }
+            Dial dial = new Dial();
+            var client = runtime.connect(new ResumableTransport(dial)).toCompletableFuture().get(3, TimeUnit.SECONDS);
+            assertTrue(client.supports(ResumableTransport.CAPABILITY));
+            var remote = new CompletableFuture<ReactiveStream>();
+            server.get(2, TimeUnit.SECONDS).subscribe(new Flow.Subscriber<>() {
+                @Override public void onSubscribe(Flow.Subscription subscription) { subscription.request(1); }
+                @Override public void onNext(ReactiveStream stream) { remote.complete(stream); }
+                @Override public void onError(Throwable error) { remote.completeExceptionally(error); }
+                @Override public void onComplete() {}
+            });
+            var states = new LinkedBlockingQueue<SessionState>();
+            client.onStateChange(states::add);
+            var a = client.open().toCompletableFuture().get(2, TimeUnit.SECONDS);
+            var b = remote.get(2, TimeUnit.SECONDS);
+            Messages fromClient = new Messages(), fromServer = new Messages();
+            a.subscribe(fromServer);
+            b.subscribe(fromClient);
+            a.send(new byte[]{1}).toCompletableFuture().get(2, TimeUnit.SECONDS);
+            assertArrayEquals(new byte[]{1}, fromClient.items.poll(2, TimeUnit.SECONDS));
+            PausingTransport first = dial.paused;
+            first.pauseNextWrite();
+            var pending = a.send(new byte[]{2}).toCompletableFuture();
+            first.entered.get(2, TimeUnit.SECONDS);
+            first.heldLane.close("broken").toCompletableFuture().get(2, TimeUnit.SECONDS);
+            assertEquals(SessionState.RESUMING, states.poll(2, TimeUnit.SECONDS));
+            assertEquals(SessionState.READY, states.poll(2, TimeUnit.SECONDS));
+            pending.get(2, TimeUnit.SECONDS);
+            first.held.completeExceptionally(new IllegalStateException("late write error"));
+            b.send(new byte[]{3}).toCompletableFuture().get(2, TimeUnit.SECONDS);
+            assertArrayEquals(new byte[]{2}, fromClient.items.poll(2, TimeUnit.SECONDS));
+            assertArrayEquals(new byte[]{3}, fromServer.items.poll(2, TimeUnit.SECONDS));
+            a.complete().toCompletableFuture().get(2, TimeUnit.SECONDS);
+            b.complete().toCompletableFuture().get(2, TimeUnit.SECONDS);
+            fromClient.ended.get(2, TimeUnit.SECONDS);
+            fromServer.ended.get(2, TimeUnit.SECONDS);
+            assertTrue(fromClient.items.isEmpty());
+            assertTrue(fromServer.items.isEmpty());
+            client.close().toCompletableFuture().get(2, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    void silentPeerExpiresWhileWriterIsStuckAndRejectsPendingSignal() throws Exception {
+        MemoryTransport.Pair pair = MemoryTransport.pair();
+        PausingTransport wire = new PausingTransport(pair.left());
+        var server = PrpRuntime.defaults().accept(pair.right());
+        var client = PrpRuntime.builder().liveness(new LivenessOptions(Duration.ofMillis(40), Duration.ofMillis(250)))
+            .build().connect(wire).toCompletableFuture().get(2, TimeUnit.SECONDS);
+        wire.pauseNextWrite();
+        var pending = client.signal(List.of()).toCompletableFuture();
+        wire.entered.get(1, TimeUnit.SECONDS);
+        assertThrows(java.util.concurrent.ExecutionException.class, () -> pending.get(2, TimeUnit.SECONDS));
+        assertEquals(SessionState.DETACHED, client.state());
+        server.toCompletableFuture().join().close().toCompletableFuture().get(2, TimeUnit.SECONDS);
+    }
+
+    @Test
+    void closeDeadlineReleasesBlockedWriterAndCoalescesConcurrentClose() throws Exception {
+        MemoryTransport.Pair pair = MemoryTransport.pair();
+        PausingTransport wire = new PausingTransport(pair.left());
+        PrpRuntime.defaults().accept(pair.right());
+        var client = PrpRuntime.builder().closeTimeout(Duration.ofMillis(50)).build().connect(wire)
+            .toCompletableFuture().get(2, TimeUnit.SECONDS);
+        wire.pauseNextWrite();
+        var pending = client.signal(List.of()).toCompletableFuture();
+        wire.entered.get(1, TimeUnit.SECONDS);
+        var close = client.close("done");
+        assertSame(close, client.close());
+        close.toCompletableFuture().get(1, TimeUnit.SECONDS);
+        assertEquals(SessionState.CLOSED, client.state());
+        assertTrue(pending.isCompletedExceptionally());
+    }
+
     @Test
     void synchronousCompleteDoesNotHoldStreamMonitorWhileWaitingForSession() throws Exception {
         raceIncomingCompleteWithLocalWrite(false);

@@ -32,6 +32,7 @@ public final class KwikWebTransportServer implements WebTransportServer {
     private final Set<String> allowedOrigins;
     private final Map<String, WebTransportHandler> routes;
     private final Duration idleTimeout;
+    private final boolean dedicatedConnections;
     private final long maxConnectionBufferBytes;
     private final long maxStreamBufferBytes;
     private final int maxSessionsPerConnection;
@@ -56,6 +57,7 @@ public final class KwikWebTransportServer implements WebTransportServer {
         allowedOrigins = Set.copyOf(builder.allowedOrigins);
         routes = Map.copyOf(builder.routes);
         idleTimeout = builder.idleTimeout;
+        dedicatedConnections = builder.dedicatedConnections;
         maxConnectionBufferBytes = builder.maxConnectionBufferBytes;
         maxStreamBufferBytes = builder.maxStreamBufferBytes;
         maxSessionsPerConnection = builder.maxSessionsPerConnection;
@@ -90,7 +92,8 @@ public final class KwikWebTransportServer implements WebTransportServer {
                 maxSessionsPerConnection,
                 maxBidiPerSession,
                 maxUniPerSession,
-                maxBufferedStreams
+                maxBufferedStreams,
+                dedicatedConnections
             );
             KwikHttp3ApplicationProtocolFactory applicationFactory = new KwikHttp3ApplicationProtocolFactory(
                 createdExtensionFactory,
@@ -209,6 +212,7 @@ public final class KwikWebTransportServer implements WebTransportServer {
         private char[] privateKeyPassword = new char[0];
         private final Set<String> allowedOrigins = new LinkedHashSet<>();
         private final Map<String, WebTransportHandler> routes = new LinkedHashMap<>();
+        private boolean dedicatedConnections;
         private Duration idleTimeout = Duration.ofSeconds(30);
         private long maxConnectionBufferBytes = 128L * 1024 * 1024;
         private long maxStreamBufferBytes = 64L * 1024 * 1024;
@@ -261,6 +265,12 @@ public final class KwikWebTransportServer implements WebTransportServer {
                 throw new IllegalArgumentException("WebTransport route is already registered: " + path);
             }
             routes.put(path, handler);
+            return this;
+        }
+
+        @Override
+        public WebTransportServer.Builder dedicatedConnections(boolean enabled) {
+            dedicatedConnections = enabled;
             return this;
         }
 
