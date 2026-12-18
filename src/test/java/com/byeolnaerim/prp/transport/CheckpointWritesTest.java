@@ -15,7 +15,7 @@ import static org.junit.jupiter.api.Assertions.*;
 class CheckpointWritesTest {
     private record Group(List<CheckpointWrites.Update> updates, CompletableFuture<IntPredicate> gate) {}
     private final LinkedBlockingQueue<Group> groups = new LinkedBlockingQueue<>();
-    private final CheckpointWrites writes = new CheckpointWrites(4, updates -> {
+    private final CheckpointWrites writes = new CheckpointWrites(4, 4, 512, updates -> {
         var gate = new CompletableFuture<IntPredicate>();
         groups.add(new Group(updates, gate));
         return gate;
@@ -67,6 +67,32 @@ class CheckpointWritesTest {
         last.gate.complete(i -> false);
         assertFalse(duplicate.get(2, TimeUnit.SECONDS));
         held.forEach(group -> group.gate.complete(i -> true));
+    }
+
+    @Test void slowDocumentWritesCanOverlapWithoutGrowingIndividualGroups() throws Exception {
+        var documents = new CheckpointWrites(1, 2, 64, updates -> {
+            var gate = new CompletableFuture<IntPredicate>();
+            groups.add(new Group(updates, gate));
+            return gate;
+        });
+        var first = documents.submit("first", 1, 10000, new byte[1], false);
+        var stalled = next();
+        for (int i = 0; i < 130; i++) documents.submit(String.valueOf(i), 1, 10000, new byte[1], true);
+        assertTrue(groups.isEmpty());
+        CompletableFuture.delayedExecutor(60, TimeUnit.MILLISECONDS).execute(() -> stalled.gate.complete(i -> true));
+        assertTrue(first.toCompletableFuture().get(3, TimeUnit.SECONDS));
+        var a = next();
+        var last = documents.submit("last", 1, 10000, new byte[1], false);
+        var b = next();
+        assertEquals(64, a.updates.size());
+        assertEquals(64, b.updates.size());
+        assertTrue(groups.isEmpty());
+        b.gate.complete(i -> true);
+        var tail = next();
+        assertEquals(3, tail.updates.size());
+        tail.gate.complete(i -> true);
+        a.gate.complete(i -> true);
+        assertTrue(last.toCompletableFuture().get(3, TimeUnit.SECONDS));
     }
 
     @Test void uncertainCommitFailsOnlyItsGroupWithoutRetryAndQueueRejectsOverflow() throws Exception {

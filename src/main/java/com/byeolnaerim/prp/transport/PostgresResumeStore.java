@@ -16,7 +16,7 @@ public final class PostgresResumeStore implements ResumeStore.Reactive {
     private static final String NOW = "(extract(epoch from clock_timestamp()) * 1000)::bigint";
     private static final String LIVE = " WHERE id=$1 AND revision=$2 AND expires>" + NOW;
     private final ConnectionFactory connections;
-    private final CheckpointWrites writes = new CheckpointWrites(16, this::commit);
+    private final CheckpointWrites writes = new CheckpointWrites(16, 4, 512, this::commit);
 
     public PostgresResumeStore(ConnectionFactory connections) {
         this.connections = connections;

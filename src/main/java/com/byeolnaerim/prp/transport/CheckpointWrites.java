@@ -16,15 +16,18 @@ final class CheckpointWrites {
     record Update(String key, long revision, long expires, byte[] bytes, boolean append,
                   CompletableFuture<Boolean> result) {}
 
-    private final int concurrency;
+    private final int concurrency, slowConcurrency, groupSize;
     private long slowUntil = System.nanoTime();
     private final Function<List<Update>, CompletionStage<IntPredicate>> send;
     private final ArrayDeque<Update> pending = new ArrayDeque<>();
     private int active;
     private long queuedBytes;
 
-    CheckpointWrites(int concurrency, Function<List<Update>, CompletionStage<IntPredicate>> send) {
+    CheckpointWrites(int concurrency, int slowConcurrency, int groupSize,
+                     Function<List<Update>, CompletionStage<IntPredicate>> send) {
         this.concurrency = concurrency;
+        this.slowConcurrency = slowConcurrency;
+        this.groupSize = groupSize;
         this.send = send;
     }
 
@@ -45,7 +48,7 @@ final class CheckpointWrites {
     }
 
     private int parallelism() {
-        return System.nanoTime() - slowUntil < 0 ? 4 : concurrency;
+        return System.nanoTime() - slowUntil < 0 ? slowConcurrency : concurrency;
     }
 
     private void drain() {
@@ -69,8 +72,8 @@ final class CheckpointWrites {
             result = CompletableFuture.failedFuture(failure);
         }
         result.whenComplete((matches, error) -> {
-            // A long WAL or journal wait should collect larger groups rather than
-            // occupy every driver connection. Normal traffic can go straight through.
+            // Back off a shared WAL bottleneck, or overlap independent document
+            // updates after a journal stall, according to the store's limits.
             boolean more;
             synchronized (pending) {
                 if (System.nanoTime() - start >= TimeUnit.MILLISECONDS.toNanos(50))
@@ -96,7 +99,7 @@ final class CheckpointWrites {
     }
 
     private List<Update> takeBatch() {
-        int count = Math.min(512, pending.size());
+        int count = Math.min(groupSize, pending.size());
         var batch = new ArrayList<Update>(count);
         var keys = new HashSet<String>();
         int bytes = 0;

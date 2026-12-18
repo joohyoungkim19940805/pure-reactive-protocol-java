@@ -48,7 +48,9 @@ public final class MongoResumeStore implements ResumeStore.Reactive {
 
     private MongoResumeStore(MongoCollection<Document> sessions, MongoCluster cluster) {
         this.sessions = sessions.withWriteConcern(DURABLE).withReadPreference(ReadPreference.primary());
-        writes = cluster == null ? null : new CheckpointWrites(8, batch -> commit(cluster, batch));
+        // A bulk result waits for the last document. Keep batches short and allow
+        // more independent batches to drain the queue after a journal stall.
+        writes = cluster == null ? null : new CheckpointWrites(8, 24, 64, batch -> commit(cluster, batch));
     }
 
     public CompletionStage<Void> initialize() {
