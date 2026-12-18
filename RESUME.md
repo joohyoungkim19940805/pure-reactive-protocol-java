@@ -92,6 +92,8 @@ return RedisResumeStore.open(connection).thenApply(store ->
 
 Each `prp:resume:<digest>` string has an eight-byte revision followed by the base and changes. Lua compares the revision as bytes, updates the string and applies the absolute expiry in one script. Provision the database account for `CONFIG GET`, `EVALSHA`, `EVAL` and the script commands `STRLEN`, `GET`, `GETRANGE`, `SET`, `SETRANGE`, `APPEND`, `DEL` and `PEXPIREAT` on the dedicated prefix. Reserve memory for the journal and AOF rewrites. Never evict a live checkpoint to make room for a new session.
 
+Overlapping writes on one store share a Lua call. An idle store sends immediately. While a call awaits durable confirmation, the next group can accumulate up to 1,024 writes or 1 MiB of payload, with a larger image sent alone. The waiting queue rejects new work beyond 8,192 entries or 64 MiB of payload. Each key retains its own CAS result, expiration and error. Only a missing script permits a retry by the adapter. Use a single primary or Sentinel. This multi-key script requires the keys on the same Redis node.
+
 ## Liveness under load
 
 One unanswered reliable probe is enough during a continuous period of silence. New inbound traffic rearms probing. Timeout checks continue while a write is pending. The timeout and recovery window remain independent.
