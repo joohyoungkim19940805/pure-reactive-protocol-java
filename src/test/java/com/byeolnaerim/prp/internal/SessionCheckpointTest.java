@@ -3,10 +3,17 @@ package com.byeolnaerim.prp.internal;
 import com.byeolnaerim.prp.transport.ResumableTransport.Limits;
 import com.byeolnaerim.prp.transport.ResumeStore;
 import com.byeolnaerim.prp.StreamAcceptor;
+import com.byeolnaerim.prp.core.CompactFrameCodec;
+import com.byeolnaerim.prp.core.FrameCodec;
+import com.byeolnaerim.prp.core.FrameKind;
+import com.byeolnaerim.prp.core.ProtocolFrame;
+import com.byeolnaerim.prp.core.ProtocolLimits;
 import com.byeolnaerim.prp.transport.LaneRequirements;
 import com.byeolnaerim.prp.transport.MemoryTransport;
 import com.byeolnaerim.prp.transport.ResumableTransport;
 import java.nio.ByteBuffer;
+import java.math.BigInteger;
+import java.util.List;
 import java.util.Arrays;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
@@ -78,6 +85,21 @@ class SessionCheckpointTest {
                 .thenCompose(l -> l.write(resume)).toCompletableFuture().get(2, TimeUnit.SECONDS);
             assertTrue(next.toCompletableFuture().get(2, TimeUnit.SECONDS).isPresent());
             assertEquals(snapshot.revision() + 1, store.image.revision());
+        }
+    }
+
+    @Test void onlyHeartbeatReceiptsCanWaitForRenewal() throws Exception {
+        for (boolean compact : new boolean[]{false, true}) {
+            var store = new Store();
+            var checkpoint = seed(store, Limits.DEFAULT);
+            checkpoint.configure(compact, ProtocolLimits.DEFAULT, ProtocolLimits.DEFAULT);
+            for (var kind : List.of(FrameKind.PING, FrameKind.PONG, FrameKind.SIGNAL)) {
+                var frame = new ProtocolFrame(kind, BigInteger.ZERO, BigInteger.ONE, 0, 0, List.of(),
+                    ByteBuffer.allocate(8).putLong(1).array());
+                byte[] raw = compact ? CompactFrameCodec.encode(frame, ProtocolLimits.DEFAULT)
+                    : FrameCodec.encode(frame, ProtocolLimits.DEFAULT);
+                assertEquals(kind != FrameKind.SIGNAL, checkpoint.recordAndCheckProbe(raw, true));
+            }
         }
     }
 

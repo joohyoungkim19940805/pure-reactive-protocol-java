@@ -195,6 +195,21 @@ class StreamLifecycleConcurrencyTest {
     }
 
     @Test
+    void silentPeerGetsOneProbeBeforeTheOriginalDeadline() throws Exception {
+        var pair = MemoryTransport.pair();
+        var wire = new PausingTransport(pair.left());
+        var server = PrpRuntime.defaults().accept(pair.right());
+        var client = PrpRuntime.builder().liveness(new LivenessOptions(Duration.ofMillis(50), Duration.ofMillis(400)))
+            .build().connect(wire).toCompletableFuture().get(2, TimeUnit.SECONDS);
+        var states = new LinkedBlockingQueue<SessionState>();
+        client.onStateChange(states::add);
+        wire.discard = true;
+        assertEquals(SessionState.DETACHED, states.poll(2, TimeUnit.SECONDS));
+        assertEquals(1, wire.discarded);
+        server.toCompletableFuture().get().close().toCompletableFuture().get(2, TimeUnit.SECONDS);
+    }
+
+    @Test
     void silentPeerExpiresWhileWriterIsStuckAndRejectsPendingSignal() throws Exception {
         MemoryTransport.Pair pair = MemoryTransport.pair();
         PausingTransport wire = new PausingTransport(pair.left());
@@ -412,6 +427,8 @@ class StreamLifecycleConcurrencyTest {
         volatile CompletableFuture<Void> entered, held;
         volatile TransportLane heldLane;
         volatile byte[] heldFrame;
+        volatile boolean discard;
+        volatile int discarded;
         PausingTransport(ReactiveTransport delegate) { this.delegate = delegate; }
         @Override public String id() { return delegate.id(); }
         void pauseNextWrite() { entered = new CompletableFuture<>(); held = new CompletableFuture<>(); pauseNext.set(true); }
@@ -430,6 +447,10 @@ class StreamLifecycleConcurrencyTest {
                         @Override public int maxFrameBytes() { return lane.maxFrameBytes(); }
                         @Override public Flow.Publisher<byte[]> incoming() { return lane.incoming(); }
                         @Override public CompletionStage<Void> write(byte[] frame) {
+                            if (discard) {
+                                discarded++;
+                                return CompletableFuture.completedFuture(null);
+                            }
                             if ("reliable".equals(requirements.reliability()) && pauseNext.compareAndSet(true, false)) {
                                 heldLane = lane; heldFrame = frame.clone(); entered.complete(null); return held;
                             }

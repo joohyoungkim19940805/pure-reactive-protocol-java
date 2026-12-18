@@ -238,7 +238,7 @@ public final class ResumableTransport implements ReactiveTransport {
         }
     }
 
-    private record Entry(byte[] bytes, CompletableFuture<Void> written) {}
+    private record Entry(byte[] bytes, CompletableFuture<Void> written, boolean probe) {}
 
     // Serialize binding, ACK and delivery decisions. Only one read and one write per wire
     // are in flight. No carrier I/O or user callbacks execute under the registry lock.
@@ -383,7 +383,7 @@ public final class ResumableTransport implements ReactiveTransport {
                     if (parse(record, DATA, record.length).getLong() != ++position)
                         throw new ProtocolViolationException("Invalid PRS1 checkpoint journal.");
                     journalBytes += record.length;
-                    journal.put(position, new Entry(record, new CompletableFuture<>()));
+                    journal.put(position, new Entry(record, new CompletableFuture<>(), false));
                 }
                 checkpoint.unconfirmed.clear();
                 acknowledge(ack);
@@ -431,11 +431,14 @@ public final class ResumableTransport implements ReactiveTransport {
                     if (frame.length == 0 || frame.length > limits.maxFrameBytes || last == Long.MAX_VALUE ||
                         journal.size() >= limits.maxJournalFrames || frame.length + 13 > limits.maxJournalBytes - journalBytes)
                         throw new ConnectionLostException("PRS1 replay budget exhausted.");
-                    if (checkpoint != null) checkpoint.record(frame, true);
+                    boolean probe = checkpoint != null && checkpoint.recordAndCheckProbe(frame, true);
                     byte[] bytes = header(DATA, 8 + frame.length).putLong(++last).put(frame).array();
                     journalBytes += bytes.length;
-                    journal.put(last, new Entry(bytes, frame == frames.getLast() ? result : new CompletableFuture<>()));
+                    journal.put(last, new Entry(bytes, frame == frames.getLast() ? result : new CompletableFuture<>(), probe));
                 }
+                // A probe queued behind a receipt will be committed by pump before transmission,
+                // or by lost before detachment. Neither its position nor its write is visible yet.
+                if (sending && lastWasAck && wire != null && last == cursor + 1 && journal.get(last).probe) return;
                 if (checkpoint != null && (wire == null || sending || (ackPending && !lastWasAck) || cursor < highestSent))
                     save(this::pump);
                 else pump();
@@ -444,13 +447,16 @@ public final class ResumableTransport implements ReactiveTransport {
         }
         private boolean welcomeChecked;
 
-        private void acknowledge(long value) {
+        private boolean acknowledge(long value) {
             if (value < confirmed || value > highestSent) throw new ProtocolViolationException("Invalid PRS1 acknowledgement.");
+            boolean flush = false;
             while (confirmed < value) {
                 Entry entry = journal.remove(++confirmed);
+                flush |= !entry.probe;
                 journalBytes -= entry.bytes.length;
                 entry.written.complete(null);
             }
+            return flush;
         }
 
         private void pump() {
@@ -484,11 +490,10 @@ public final class ResumableTransport implements ReactiveTransport {
             execute(() -> {
                 if (source != wire) return;
                 if (bytes.length > 4 && bytes[4] == ACK) {
-                    long previous = confirmed;
-                    acknowledge(parse(bytes, ACK, 13).getLong());
-                    // An incoming cumulative receipt only prunes replay. Fold adjacent receipts
-                    // into the next commit. A recovering peer supplies its position again.
-                    if (checkpoint != null && confirmed != previous && flushAck == null) {
+                    // A receipt covering only PING/PONG prunes no application data. Fold it into
+                    // the next write or lease renewal. Reattachment supplies the position again.
+                    boolean flush = acknowledge(parse(bytes, ACK, 13).getLong());
+                    if (checkpoint != null && flush && flushAck == null) {
                         flushAck = TIMER.schedule(() -> execute(() -> {
                             if (flushAck != null) save(() -> {});
                         }, () -> {}), 5, TimeUnit.MILLISECONDS);

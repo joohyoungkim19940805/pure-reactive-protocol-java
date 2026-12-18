@@ -70,7 +70,7 @@ return store.initialize().thenApply(ignored ->
 
 Finish initialization before advertising readiness. The application owns the client or pool and must keep it alive through session shutdown. Use the same cluster, collection or schema, synchronized clocks and compatible limits on all instances. Expiry applies even before physical cleanup. Contending owners update the same live revision conditionally. A stale owner cannot retire the next revision. Database acknowledgement, failover and backup policies determine recovery after infrastructure loss.
 
-The registry uses asynchronous load and CAS. Legacy synchronous implementations run on bounded storage workers. An incoming ACK only prunes already committed outbound data. Adjacent ACKs share a flush scheduled for 5 ms later or the next write, whichever runs first. A receiver still commits before delivering or acknowledging a new DATA record. Idle renewals skip a tick when a recent write already refreshed the lease.
+The registry uses asynchronous load and CAS. Legacy synchronous implementations run on bounded storage workers. An incoming ACK only prunes already committed outbound data. ACKs covering application frames share a flush scheduled for 5 ms later or the next write, whichever runs first. An ACK covering only PING/PONG can fold into the next checkpoint or lease renewal. The original probe is still durable before transmission. A returning peer supplies the cumulative position again. A receiver still commits before delivering or acknowledging a new DATA record. Idle renewals skip a tick when a recent write already refreshed the lease.
 
 Stores implementing `ResumeStore.Incremental` atomically append ordered changes to a full image. Each change records current positions, changed or removed streams, and newly journaled frames. Restore applies cumulative receipts without replaying application callbacks. The writer starts a fresh base on transfer, after 32 deltas, or sooner to respect the byte budget. Other stores continue receiving full images.
 
@@ -91,6 +91,10 @@ return RedisResumeStore.open(connection).thenApply(store ->
 `open` checks `appendonly yes`, `appendfsync always`, `no-appendfsync-on-rewrite no` and `maxmemory-policy noeviction` with `CONFIG GET`. Keep those settings on the primary for the entire connection lifetime, including reconnects. The check runs only at startup. See [Redis persistence](https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/). The adapter does not wait for replicas. Promoting an asynchronous replica can lose acknowledged writes.
 
 Each `prp:resume:<digest>` string has an eight-byte revision followed by the base and changes. Lua compares the revision as bytes, updates the string and applies the absolute expiry in one script. Provision the database account for `CONFIG GET`, `EVALSHA`, `EVAL` and the script commands `STRLEN`, `GET`, `GETRANGE`, `SET`, `SETRANGE`, `APPEND`, `DEL` and `PEXPIREAT` on the dedicated prefix. Reserve memory for the journal and AOF rewrites. Never evict a live checkpoint to make room for a new session.
+
+## Liveness under load
+
+One unanswered reliable probe is enough during a continuous period of silence. New inbound traffic rearms probing. Timeout checks continue while a write is pending. The timeout and recovery window remain independent.
 
 ## TypeScript initiator
 

@@ -112,6 +112,7 @@ public final class ReactiveSessionImpl implements ReactiveSession, SessionIntern
     private int pendingSignalBytes;
     private int activeSignalTasks;
     private volatile long lastInboundNanos = System.nanoTime();
+    private long probedInboundNanos;
     private BigInteger nextProbeId = BigInteger.ONE;
     private volatile java.util.concurrent.ScheduledFuture<?> livenessTask;
     private volatile boolean closing;
@@ -1089,16 +1090,20 @@ public final class ReactiveSessionImpl implements ReactiveSession, SessionIntern
         AtomicBoolean probePending = new AtomicBoolean();
         livenessTask = TIMER.scheduleWithFixedDelay(() -> {
             if (state != SessionState.READY || closing || recovering) return;
-            long silentFor = Duration.ofNanos(System.nanoTime() - lastInboundNanos).toMillis();
+            long inbound = lastInboundNanos;
+            long silentFor = Duration.ofNanos(System.nanoTime() - inbound).toMillis();
             if (silentFor >= runtime.liveness().timeout().toMillis()) {
                 if (connection instanceof ResumableTransport.Recovery recovery) {
+                    System.getLogger(ReactiveSessionImpl.class.getName()).log(System.Logger.Level.DEBUG,
+                        "PRS1 liveness timeout after {0} ms without inbound traffic", silentFor);
                     recovery.interrupt();
                     return;
                 }
                 detach(new LivenessTimeoutException("No inbound PRP frame was received for " + silentFor + "ms."));
                 return;
             }
-            if (silentFor >= interval && probePending.compareAndSet(false, true)) {
+            if (silentFor >= interval && inbound != probedInboundNanos && probePending.compareAndSet(false, true)) {
+                probedInboundNanos = inbound;
                 BigInteger probe;
                 synchronized (this) {
                     probe = nextProbeId;

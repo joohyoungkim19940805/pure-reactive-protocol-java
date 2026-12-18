@@ -93,24 +93,29 @@ public final class SessionCheckpoint {
     public boolean matchesWelcome(byte[] frame) { return java.util.Arrays.equals(welcome, frame); }
 
     public void record(byte[] raw, boolean local) {
-        if (!local && hello == null) { hello = raw; return; }
-        if (local && welcome == null) { welcome = raw; return; }
+        recordAndCheckProbe(raw, local);
+    }
+
+    /** Classify while decoding so the transport never has to parse compact frames twice. */
+    public boolean recordAndCheckProbe(byte[] raw, boolean local) {
+        if (!local && hello == null) { hello = raw; return false; }
+        if (local && welcome == null) { welcome = raw; return false; }
         if (welcome == null || inbound == null) throw new ConnectionLostException("PRS1 bootstrap incomplete.");
         ProtocolFrame frame = decode(raw, local);
         BigInteger id = frame.streamId();
         if (id.signum() == 0) {
             if (frame.kind() == FrameKind.CLOSE || frame.kind() == FrameKind.ERROR) retiring = true;
-            return;
+            return frame.kind() == FrameKind.PING || frame.kind() == FrameKind.PONG;
         }
         changed.add(id);
         if (frame.kind() == FrameKind.OPEN) {
             if (local) nextLocal = id.add(BigInteger.TWO);
             else highestRemote = id;
             streams.put(id, new Active(raw, local));
-            return;
+            return false;
         }
         Active stream = streams.get(id);
-        if (stream == null) return; // late data or cancellation
+        if (stream == null) return false; // late data or cancellation
         switch (frame.kind()) {
             case DEMAND -> {
                 if (local) stream.inCredit = Math.min(0xffffffffL, stream.inCredit + frame.credit());
@@ -141,6 +146,7 @@ public final class SessionCheckpoint {
             case CANCEL, ERROR -> streams.remove(id);
             default -> { }
         }
+        return false;
     }
 
     private static void put(DataOutputStream out, byte[] bytes) throws IOException {
