@@ -382,6 +382,8 @@ public final class ReactiveSessionImpl implements ReactiveSession, SessionIntern
         if (!(connection instanceof ResumableTransport.Recovery)) return descriptors;
         var resumable = new ArrayList<>(descriptors);
         resumable.add(CapabilityDescriptor.version1(ResumableTransport.CAPABILITY));
+        if (connection instanceof ResumableTransport.Probes)
+            resumable.add(CapabilityDescriptor.version1(ResumableTransport.PROBES));
         return List.copyOf(resumable);
     }
 
@@ -581,6 +583,8 @@ public final class ReactiveSessionImpl implements ReactiveSession, SessionIntern
         NegotiatedCapability liveness = negotiated.get(Capabilities.LIVENESS);
         if (liveness == null) throw new CapabilityMismatchException("Required capability was not negotiated: " + Capabilities.LIVENESS);
         LivenessCodec.decodeParameters(liveness.remote().parameters());
+        if (connection instanceof ResumableTransport.Probes probes && negotiated.has(ResumableTransport.PROBES))
+            probes.enableProbes();
     }
 
     private void applyDatagramCapability() {
@@ -1087,6 +1091,13 @@ public final class ReactiveSessionImpl implements ReactiveSession, SessionIntern
     private void startLiveness() {
         stopLiveness();
         long interval = runtime.liveness().interval().toMillis();
+        if (connection instanceof ResumableTransport.Probes probes && negotiated.has(ResumableTransport.PROBES)) {
+            long timeout = runtime.liveness().timeout().toMillis();
+            livenessTask = TIMER.scheduleWithFixedDelay(() -> {
+                if (state == SessionState.READY && !closing && !recovering) probes.checkLiveness(interval, timeout);
+            }, interval, interval, TimeUnit.MILLISECONDS);
+            return;
+        }
         AtomicBoolean probePending = new AtomicBoolean();
         livenessTask = TIMER.scheduleWithFixedDelay(() -> {
             if (state != SessionState.READY || closing || recovering) return;

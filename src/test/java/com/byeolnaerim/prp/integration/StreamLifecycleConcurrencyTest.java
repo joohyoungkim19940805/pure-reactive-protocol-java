@@ -84,6 +84,66 @@ class StreamLifecycleConcurrencyTest {
     }
 
     @Test
+    void probesBypassBlockedCommitWithoutMakingAnRpcVisibleEarly() throws Exception {
+        var blocked = new AtomicBoolean();
+        var started = new CountDownLatch(1);
+        var release = new CompletableFuture<Boolean>();
+        ResumeStore store = new ResumeStore() {
+            @Override public Snapshot load(String key, int max) { throw new AssertionError("unexpected recovery"); }
+            @Override public boolean compareAndSet(String key, long rev, long expiry, byte[] bytes) {
+                throw new AssertionError("synchronous write");
+            }
+            @Override public CompletionStage<Boolean> compareAndSetAsync(String key, long rev, long expiry, byte[] bytes) {
+                if (!blocked.get()) return CompletableFuture.completedFuture(true);
+                started.countDown();
+                return release;
+            }
+        };
+        var invoked = new AtomicBoolean();
+        var heartbeat = new LivenessOptions(Duration.ofMillis(100), Duration.ofMillis(800));
+        var server = PrpRuntime.builder().liveness(heartbeat)
+            .extension(new RpcProfile(BinaryPayloadCodec.INSTANCE)
+                .register("echo", RpcHandlers.<byte[], byte[]>builder(byte[].class)
+                    .requestResponse((value, context) -> {
+                        invoked.set(true);
+                        return CompletableFuture.completedFuture(value);
+                    }).build())).build();
+        var client = PrpRuntime.builder().liveness(heartbeat).extension(new RpcProfile(BinaryPayloadCodec.INSTANCE)).build();
+        var accepted = new CompletableFuture<ReactiveSession>();
+        var states = new LinkedBlockingQueue<SessionState>();
+        try (var registry = new ResumableTransport.Registry(1, ResumableTransport.Limits.DEFAULT, store,
+                org.mockito.Mockito.mock(StreamAcceptor.class))) {
+            var carrier = new ReactiveTransport() {
+                public String id() { return "stalled"; }
+                public CompletionStage<TransportConnection> connect() {
+                    var pair = MemoryTransport.pair();
+                    registry.accept(pair.right(), "scope").thenAccept(next -> next.ifPresent(t ->
+                        server.accept(t).thenAccept(accepted::complete)));
+                    return pair.left().connect();
+                }
+            };
+            var session = client.connect(new ResumableTransport(carrier, ResumableTransport.Limits.DEFAULT))
+                    .toCompletableFuture().get(3, TimeUnit.SECONDS);
+            var remote = accepted.get(3, TimeUnit.SECONDS);
+            assertTrue(session.supports(ResumableTransport.PROBES));
+            session.onStateChange(states::add);
+            remote.onStateChange(states::add);
+            blocked.set(true);
+            byte[] payload = {42};
+            var reply = new RpcPeer(session).requestResponse("echo", payload, byte[].class).toCompletableFuture();
+            assertTrue(started.await(2, TimeUnit.SECONDS));
+            assertNull(states.poll(1800, TimeUnit.MILLISECONDS));
+            assertFalse(invoked.get());
+            assertFalse(reply.isDone());
+            blocked.set(false);
+            release.complete(true);
+            assertArrayEquals(payload, reply.get(2, TimeUnit.SECONDS));
+            assertTrue(states.isEmpty(), states::toString);
+            session.close().toCompletableFuture().get(2, TimeUnit.SECONDS);
+        } finally { release.complete(false); }
+    }
+
+    @Test
     void repeatedSlowCommitsPreserveRpcAndHeartbeatDeadlines() throws Exception {
         var delay = CompletableFuture.delayedExecutor(400, TimeUnit.MILLISECONDS);
         ResumeStore store = new ResumeStore() {

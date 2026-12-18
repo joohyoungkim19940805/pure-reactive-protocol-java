@@ -113,6 +113,7 @@ class SessionCheckpointTest {
             wire.write(record(1, new byte[]{1})).toCompletableFuture().get();
             assertArrayEquals(new byte[]{1}, input.poll(2, TimeUnit.SECONDS));
             assertEquals(7, replies.poll(2, TimeUnit.SECONDS)[4]);
+            ((ResumableTransport.Probes) server).enableProbes();
             server.checkpoint().configure(false, ProtocolLimits.DEFAULT, ProtocolLimits.DEFAULT);
             lane.write(new byte[]{2}).toCompletableFuture().get(2, TimeUnit.SECONDS);
             assertEquals(6, replies.poll(2, TimeUnit.SECONDS)[4]);
@@ -125,7 +126,13 @@ class SessionCheckpointTest {
                 if (i == 2) first = commits.poll(2, TimeUnit.SECONDS);
             }
             assertNotNull(first);
-            assertTrue(input.isEmpty() && replies.isEmpty());
+            var ping = ByteBuffer.allocate(13).putInt(0x50525331).put((byte) 8).putLong(99).array();
+            wire.write(ping).toCompletableFuture().get(2, TimeUnit.SECONDS);
+            var pong = replies.poll(2, TimeUnit.SECONDS);
+            assertNotNull(pong);
+            assertEquals(9, pong[4]);
+            assertEquals(99, ByteBuffer.wrap(pong).getLong(5));
+            assertTrue(input.isEmpty() && replies.isEmpty() && commits.isEmpty());
             first.complete(true);
             var second = commits.poll(2, TimeUnit.SECONDS);
             assertEquals(2, FrameCodec.decode(input.poll(2, TimeUnit.SECONDS), ProtocolLimits.DEFAULT).payload()[0]);

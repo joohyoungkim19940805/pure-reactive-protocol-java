@@ -36,8 +36,9 @@ import java.util.function.Consumer;
 /** PRS1 reliable PRP/1 attachment. Every dial must use a fresh authenticated, confidential connection. */
 public final class ResumableTransport implements ReactiveTransport {
     public static final String CAPABILITY = "prp.core.resume";
+    public static final String PROBES = "prp.core.resume.probes";
     private static final int MAGIC = 0x50525331;
-    private static final byte START = 1, ACCEPT = 2, RESUME = 3, OK = 4, REJECT = 5, DATA = 6, ACK = 7;
+    private static final byte START = 1, ACCEPT = 2, RESUME = 3, OK = 4, REJECT = 5, DATA = 6, ACK = 7, PROBE = 8, REPLY = 9;
     private static final ScheduledThreadPoolExecutor TIMER = new ScheduledThreadPoolExecutor(1,
         Thread.ofPlatform().daemon().name("prp-resume-timer").factory());
     static { TIMER.setRemoveOnCancelPolicy(true); }
@@ -58,6 +59,12 @@ public final class ResumableTransport implements ReactiveTransport {
         default SessionCheckpoint checkpoint() { return null; }
         default void restored() {}
         default CompletionStage<Void> writeBatch(List<byte[]> frames) { throw new UnsupportedOperationException(); }
+    }
+
+    /** Only negotiated peers can use unsequenced, attachment-local liveness records. */
+    public interface Probes extends Recovery {
+        void enableProbes();
+        void checkLiveness(long intervalMillis, long timeoutMillis);
     }
 
     private final ReactiveTransport carrier;
@@ -217,14 +224,38 @@ public final class ResumableTransport implements ReactiveTransport {
         private volatile Runnable abandon = () -> {};
         private volatile Flow.Subscription subscription;
         private volatile Link owner;
+        private CompletionStage<Void> output;
+        private volatile long lastInbound;
+        private long nextProbe, outstanding;
+        private boolean interrupted, singleRead;
+
         Wire(TransportConnection connection) { this.connection = connection; }
+
+        // After the preface the link loop owns the writer. A probe may overtake
+        // a pending checkpoint but must never overlap a physical lane write.
         CompletionStage<Void> write(byte[] bytes) {
+            if (output == null || output.toCompletableFuture().isDone()) return output = send(bytes);
+            return output = output.thenCompose(ignored -> send(bytes));
+        }
+
+        private CompletionStage<Void> send(byte[] bytes) {
+            if (released.get()) return CompletableFuture.failedFuture(new ConnectionLostException());
             try { return lane.write(bytes); }
             catch (Throwable error) { return CompletableFuture.failedFuture(error); }
         }
         @Override public void onSubscribe(Flow.Subscription next) { subscription = next; next.request(1); }
         @Override public void onNext(byte[] bytes) {
-            if (!first.complete(bytes)) owner.receive(this, bytes);
+            if (first.complete(bytes)) return;
+            if (owner.probes && bytes.length >= 5) {
+                if (bytes[4] == PROBE || bytes[4] == REPLY) {
+                    owner.loop.execute(() -> owner.control(this, bytes));
+                    return;
+                }
+                // Timestamp at the carrier. Finishing an old checkpoint proves
+                // nothing about the peer's current reachability.
+                if (bytes[4] == DATA) lastInbound = System.nanoTime();
+            }
+            owner.receive(this, bytes);
         }
         @Override public void onError(Throwable error) { onComplete(); }
         @Override public void onComplete() {
@@ -243,7 +274,8 @@ public final class ResumableTransport implements ReactiveTransport {
 
     // Serialize binding, ACK and delivery decisions. A durable receiver can stage a bounded burst
     // while a prior checkpoint is in flight. No carrier I/O or user callbacks execute under the registry lock.
-    private static final class Link implements Recovery, TransportLane {
+    private static final class Link implements Probes, TransportLane {
+        private volatile boolean probes;
         private final Limits limits;
         private final byte[] token;
         private final ReactiveTransport dial;
@@ -353,6 +385,69 @@ public final class ResumableTransport implements ReactiveTransport {
             execute(() -> { notify = listener; if (expiry != null) notify.accept(true); }, () -> {});
         }
         @Override public void interrupt() { execute(() -> { if (wire != null) lost(wire); }, () -> {}); }
+
+        @Override public void enableProbes() {
+            loop.execute(() -> {
+                probes = true;
+                if (wire != null) wire.lastInbound = System.nanoTime();
+                if (wire != null && wire.singleRead) {
+                    wire.singleRead = false;
+                    wire.subscription.request(1);
+                }
+            });
+        }
+
+        @Override public void checkLiveness(long intervalMillis, long timeoutMillis) {
+            loop.execute(() -> {
+                Wire current = wire;
+                if (!probes || current == null || current.owner != this || current.interrupted || current.released.get()) return;
+                long silent = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - current.lastInbound);
+                if (silent >= timeoutMillis) {
+                    System.getLogger(ResumableTransport.class.getName()).log(System.Logger.Level.DEBUG,
+                        "PRS1 liveness timeout after {0} ms without inbound traffic", silent);
+                    interruptCarrier(current);
+                } else if (silent >= intervalMillis && current.outstanding == 0) {
+                    if (++current.nextProbe == 0) current.nextProbe++;
+                    current.outstanding = current.nextProbe;
+                    sendControl(current, PROBE, current.outstanding);
+                }
+            });
+        }
+
+        private void control(Wire source, byte[] bytes) {
+            if (wire != source || source.interrupted || source.released.get()) return;
+            long id;
+            try {
+                id = parse(bytes, bytes[4], 13).getLong();
+                if (id == 0 || (bytes[4] == REPLY && source.outstanding != id))
+                    throw new ProtocolViolationException("Invalid PRS1 probe.");
+            } catch (ProtocolViolationException failure) {
+                execute(() -> { if (wire == source) end(failure, "invalid PRS1 probe"); }, () -> {});
+                return;
+            }
+            source.lastInbound = System.nanoTime();
+            if (bytes[4] == PROBE) sendControl(source, REPLY, id);
+            else {
+                source.outstanding = 0;
+                source.subscription.request(1);
+            }
+        }
+
+        private void sendControl(Wire source, byte kind, long id) {
+            source.write(header(kind, 8).putLong(id).array()).whenCompleteAsync((ignored, error) -> {
+                if (wire != source || source.interrupted) return;
+                if (error != null) interruptCarrier(source);
+                else if (kind == REPLY) source.subscription.request(1);
+            }, loop);
+        }
+
+        private void interruptCarrier(Wire source) {
+            if (wire != source || source.interrupted) return;
+            source.interrupted = true;
+            source.release();
+            execute(() -> { if (wire == source) lost(source); }, () -> {});
+            notify.accept(true);
+        }
 
         @Override public SessionCheckpoint checkpoint() { return checkpoint; }
 
@@ -552,14 +647,14 @@ public final class ResumableTransport implements ReactiveTransport {
             wire = null;
             previous.release();
             if (renewal != null) renewal.cancel(false);
-            save(this::detached);
+            save(() -> detached(previous.interrupted));
         }
 
-        private void detached() {
+        private void detached(boolean alreadyNotified) {
             expiry = TIMER.schedule(() -> execute(() -> {
                 if (wire == null) end(new ConnectionLostException("PRS1 recovery window expired."), "expired");
             }, () -> {}), limits.window.toMillis(), TimeUnit.MILLISECONDS);
-            notify.accept(true);
+            if (!alreadyNotified) notify.accept(true);
             if (dial != null) schedule(100);
         }
 
@@ -609,7 +704,7 @@ public final class ResumableTransport implements ReactiveTransport {
                 if (renewal != null) renewal.cancel(false);
             }
             save(() -> {
-                if (previous != null) detached();
+                if (previous != null) detached(previous.interrupted);
                 next.write(header(OK, 16).putLong(epoch).putLong(received).array()).whenComplete((ignored, error) ->
                     execute(() -> {
                         if (error != null || attempt != epoch || next.released.get()) { reject.run(); return; }
@@ -646,13 +741,19 @@ public final class ResumableTransport implements ReactiveTransport {
                         if (wire == next && checkpoint.renewalDue(delay)) save(() -> {});
                     }, () -> {}), delay, delay, TimeUnit.MILLISECONDS);
                 }
+                next.lastInbound = System.nanoTime();
                 next.owner = this;
-                next.ended.thenRun(() -> execute(() -> lost(next), () -> {}));
-                // Never enlarge the read window beyond eight records or the journal byte
-                // budget. Large-frame transports keep a single outstanding read.
+                next.ended.thenRun(() -> loop.execute(() -> {
+                    if (wire != next) return;
+                    if (probes && suspended) interruptCarrier(next);
+                    else execute(() -> { if (wire == next) lost(next); }, () -> {});
+                }));
+                // One extra credit on a single-read durable lane lets a probe
+                // through while the first application record waits for storage.
                 int window = checkpoint == null ? 1 : Math.max(1, Math.min(8,
                     Math.min(limits.maxJournalFrames, Math.min(512 * 1024, limits.maxJournalBytes) / (limits.maxFrameBytes + 13))));
-                next.subscription.request(window);
+                next.singleRead = checkpoint != null && window == 1 && !probes;
+                next.subscription.request(checkpoint != null && window == 1 && probes ? 2 : window);
                 pump();
                 ready.run();
             });

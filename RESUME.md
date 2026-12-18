@@ -17,6 +17,12 @@ Each record occupies one message on a reliable ordered lane. A byte stream retai
 | 5 REJECT | empty | Refuse admission or an unknown session |
 | 6 DATA | position, complete encoded PRP frame | Deliver one reliable frame |
 | 7 ACK | received | Cumulative receipt for the opposite direction |
+| 8 PROBE | nonzero unsigned 64-bit ID | Check this attachment without advancing replay state |
+| 9 REPLY | same ID | Answer a PROBE on the current attachment |
+
+Peers that negotiate `prp.core.resume.probes` v1 in HELLO and WELCOME use these two 13-byte control records for idle checks. The ID is big-endian. Each attachment has at most one outstanding probe per direction. An unsolicited or mismatched REPLY is invalid. A replacement starts with fresh probe state. With an older peer the original sequenced PRP PING/PONG path remains active.
+
+PROBE and REPLY share the ordered physical writer but have no DATA position, PRP sequence, ACK or checkpoint. Receiving a probe or its matching reply demonstrates transport activity only. Neither a live attachment nor an ACK commits an application transaction. Storage waits do not pause the peer timer or extend RPC deadlines. A saturated carrier or exhausted bounded receive window can still prevent control delivery. Ordinary records still wait for durable state before delivery or transmission.
 
 Each direction assigns positions starting at one, including bootstrap, PING and terminal frames. A receiver admits only its next position to the bounded logical input queue. It acknowledges the highest contiguous admitted position. ACKs do not acknowledge other ACKs. Receipt confirms acceptance into the live session. It gives no guarantee that an application transaction committed.
 
@@ -92,7 +98,7 @@ The collection constructor continues to use individual writes. Both modes use pr
 
 PostgreSQL groups up to 512 distinct keys and normally allows 16 concurrent groups. After a write takes at least 50 ms, it limits new dispatches to four concurrent groups for one second to reduce WAL contention. MongoDB caps each group at 64 distinct keys because its bulk result waits for every document. It allows eight concurrent groups normally and up to 24 for one second after the same delay to drain independent updates. Idle writers send immediately. Each group carries at most 4 MiB of payload, with larger images sent alone. The queue rejects new work above 8,192 pending entries or 64 MiB. Size the driver pool for other operations including initial writes, recovery and expiry cleanup.
 
-A persistent acceptor can read ahead by up to eight records within 512 KiB and the configured journal budget, retaining one outstanding read for larger frame limits. Adjacent DATA records waiting in the same mailbox can share one durable update. Delivery remains ordered and the cumulative receipt follows successful persistence. A queued output behind an in-flight ACK waits for its send checkpoint. The receiver never batches across a receipt or a change of attachment. The PRS1 wire, replay positions and deadlines are unchanged.
+A persistent acceptor can read ahead by up to eight records within 512 KiB and the configured journal budget, retaining one outstanding read for larger frame limits with legacy peers. Negotiated probes allow a second outstanding record on a durable single-read lane so a pending commit can still receive a probe. Adjacent DATA records waiting in the same mailbox can share one durable update. Delivery remains ordered and the cumulative receipt follows successful persistence. A queued output behind an in-flight ACK waits for its send checkpoint. The receiver never batches across a receipt or a change of attachment. The PRS1 wire, replay positions and deadlines are unchanged.
 
 ### Redis
 
