@@ -78,6 +78,22 @@ The three network stores check the live revision and size before a local reattac
 
 For file upgrades, stop writers and back up the directory first. The new reader accepts full PRJ1 records. Negative on-disk revisions now mark append records and require the new reader. Do not mix these writers with older binaries. Rollback requires a compatible backup.
 
+### Overlapping checkpoint writes
+
+PostgreSQL combines concurrent updates with `UPDATE ... FROM unnest(...)` and returns the IDs that passed revision and expiry checks. Keep the primary key unique. The driver must support arrays of text, bigint, integer and boolean plus binary bytea. This path was tested with R2DBC PostgreSQL 1.1.2.
+
+With MongoDB 8 or later and the Reactive Streams driver supporting client bulk writes (tested with 5.8.1), opt in when constructing the store.
+
+```java
+var store = MongoResumeStore.batched(client, new MongoNamespace(databaseName, "prp_sessions"));
+```
+
+The collection constructor continues to use individual writes. Both modes use primary reads and majority journaled writes. Bulk updates request individual results so a stale revision cannot be counted as a successful save. Ambiguous failures and write concern errors fail the group. The adapter never retries the group itself. Creation and deletion still use individual CAS operations.
+
+The PostgreSQL and MongoDB bulk paths allow 16 and 8 concurrent groups respectively. A write taking at least 50 ms limits new dispatches to four concurrent groups for one second. Idle writers send immediately. Each group contains at most 512 distinct keys and 4 MiB of payload, with larger images sent alone. The queue rejects new work above 8,192 pending entries or 64 MiB. Size the driver pool for other operations including initial writes, recovery and expiry cleanup.
+
+A persistent acceptor can read ahead by up to eight records within 512 KiB and the configured journal budget, retaining one outstanding read for larger frame limits. Adjacent DATA records waiting in the same mailbox can share one durable update. Delivery remains ordered and the cumulative receipt follows successful persistence. A queued output behind an in-flight ACK waits for its send checkpoint. The receiver never batches across a receipt or a change of attachment. The PRS1 wire, replay positions and deadlines are unchanged.
+
 ### Redis
 
 Open a connection at application startup, then keep the connection and client alive through registry shutdown. Use UTF-8 keys and raw binary values.

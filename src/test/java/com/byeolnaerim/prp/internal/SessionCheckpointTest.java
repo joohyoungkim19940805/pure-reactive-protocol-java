@@ -88,6 +88,73 @@ class SessionCheckpointTest {
         }
     }
 
+    @Test void queuedBurstWaitsForOneCommitBeforeDeliveryAndReceipt() throws Exception {
+        var limits = new Limits(Limits.DEFAULT.window(), Limits.DEFAULT.attemptTimeout(), 32, 4096, 256);
+        var commits = new java.util.concurrent.LinkedBlockingQueue<CompletableFuture<Boolean>>();
+        Store store = new Store() {
+            @Override public CompletionStage<Boolean> appendAsync(String key, long revision, long expiry, byte[] delta) {
+                var gate = new CompletableFuture<Boolean>();
+                commits.add(gate);
+                return gate.thenCompose(ok -> super.appendAsync(key, revision, expiry, delta));
+            }
+        };
+        try (var registry = new ResumableTransport.Registry(1, limits, store, org.mockito.Mockito.mock(StreamAcceptor.class))) {
+            var pair = MemoryTransport.pair();
+            var admission = registry.accept(pair.right(), "scope").toCompletableFuture();
+            var wire = pair.left().connect().thenCompose(c -> c.openLane(LaneRequirements.reliableOrdered(269)))
+                .toCompletableFuture().get(2, TimeUnit.SECONDS);
+            var replies = collect(wire.incoming());
+            wire.write(new byte[]{80, 82, 83, 49, 1}).toCompletableFuture().get();
+            var server = (ResumableTransport.Recovery) admission.get(2, TimeUnit.SECONDS).orElseThrow()
+                .connect().toCompletableFuture().get();
+            assertEquals(2, replies.poll(2, TimeUnit.SECONDS)[4]);
+            var lane = server.openLane(LaneRequirements.reliableOrdered(256)).toCompletableFuture().get();
+            var input = collect(lane.incoming());
+            wire.write(record(1, new byte[]{1})).toCompletableFuture().get();
+            assertArrayEquals(new byte[]{1}, input.poll(2, TimeUnit.SECONDS));
+            assertEquals(7, replies.poll(2, TimeUnit.SECONDS)[4]);
+            server.checkpoint().configure(false, ProtocolLimits.DEFAULT, ProtocolLimits.DEFAULT);
+            lane.write(new byte[]{2}).toCompletableFuture().get(2, TimeUnit.SECONDS);
+            assertEquals(6, replies.poll(2, TimeUnit.SECONDS)[4]);
+
+            CompletableFuture<Boolean> first = null;
+            for (int i = 2; i <= 6; i++) {
+                var signal = new ProtocolFrame(FrameKind.SIGNAL, BigInteger.ZERO, BigInteger.valueOf(i),
+                    0, 0, List.of(), new byte[]{(byte) i});
+                wire.write(record(i, FrameCodec.encode(signal, ProtocolLimits.DEFAULT))).toCompletableFuture().get();
+                if (i == 2) first = commits.poll(2, TimeUnit.SECONDS);
+            }
+            assertNotNull(first);
+            assertTrue(input.isEmpty() && replies.isEmpty());
+            first.complete(true);
+            var second = commits.poll(2, TimeUnit.SECONDS);
+            assertEquals(2, FrameCodec.decode(input.poll(2, TimeUnit.SECONDS), ProtocolLimits.DEFAULT).payload()[0]);
+            assertEquals(2, ByteBuffer.wrap(replies.poll(2, TimeUnit.SECONDS)).getLong(5));
+            assertTrue(input.isEmpty() && replies.isEmpty());
+            second.complete(true);
+            for (int i = 3; i <= 6; i++)
+                assertEquals(i, FrameCodec.decode(input.poll(2, TimeUnit.SECONDS), ProtocolLimits.DEFAULT).payload()[0]);
+            assertEquals(6, ByteBuffer.wrap(replies.poll(2, TimeUnit.SECONDS)).getLong(5));
+            assertTrue(commits.isEmpty());
+            server.close(null, "test complete").toCompletableFuture().get(2, TimeUnit.SECONDS);
+        }
+    }
+
+    private static byte[] record(long position, byte[] data) {
+        return ByteBuffer.allocate(13 + data.length).putInt(0x50525331).put((byte) 6).putLong(position).put(data).array();
+    }
+
+    private static java.util.concurrent.BlockingQueue<byte[]> collect(java.util.concurrent.Flow.Publisher<byte[]> source) {
+        var queue = new java.util.concurrent.LinkedBlockingQueue<byte[]>();
+        source.subscribe(new java.util.concurrent.Flow.Subscriber<>() {
+            @Override public void onSubscribe(java.util.concurrent.Flow.Subscription s) { s.request(Long.MAX_VALUE); }
+            @Override public void onNext(byte[] bytes) { queue.add(bytes); }
+            @Override public void onComplete() {}
+            @Override public void onError(Throwable error) { fail(error); }
+        });
+        return queue;
+    }
+
     @Test void onlyHeartbeatReceiptsCanWaitForRenewal() throws Exception {
         for (boolean compact : new boolean[]{false, true}) {
             var store = new Store();

@@ -1,16 +1,26 @@
 package com.byeolnaerim.prp.transport;
 
+import com.mongodb.ClientBulkWriteException;
+import com.mongodb.MongoNamespace;
 import com.mongodb.MongoWriteException;
 import com.mongodb.ReadPreference;
 import com.mongodb.WriteConcern;
 import com.mongodb.client.model.IndexOptions;
 import com.mongodb.client.model.UpdateOptions;
+import com.mongodb.client.model.bulk.ClientBulkWriteOptions;
+import com.mongodb.client.model.bulk.ClientBulkWriteResult;
+import com.mongodb.client.model.bulk.ClientNamespacedWriteModel;
+import com.mongodb.reactivestreams.client.MongoCluster;
 import com.mongodb.reactivestreams.client.MongoCollection;
+import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.TimeUnit;
+import java.util.function.IntPredicate;
 import org.bson.Document;
+import org.bson.conversions.Bson;
 import org.bson.types.Binary;
 import reactor.core.publisher.Mono;
 
@@ -23,9 +33,22 @@ public final class MongoResumeStore implements ResumeStore.Reactive {
     public static final int MAX_BYTES = 15 * 1024 * 1024;
     private final MongoCollection<Document> sessions;
 
+    private static final WriteConcern DURABLE = WriteConcern.MAJORITY.withJournal(true);
+    private final CheckpointWrites writes;
+
     public MongoResumeStore(MongoCollection<Document> sessions) {
-        this.sessions = sessions.withWriteConcern(WriteConcern.MAJORITY.withJournal(true))
-            .withReadPreference(ReadPreference.primary());
+        this(sessions, null);
+    }
+
+    /** MongoDB 8+ client bulk writes report the matched count of each revision independently. */
+    public static MongoResumeStore batched(MongoCluster cluster, MongoNamespace namespace) {
+        return new MongoResumeStore(cluster.getDatabase(namespace.getDatabaseName())
+            .getCollection(namespace.getCollectionName()), cluster.withWriteConcern(DURABLE));
+    }
+
+    private MongoResumeStore(MongoCollection<Document> sessions, MongoCluster cluster) {
+        this.sessions = sessions.withWriteConcern(DURABLE).withReadPreference(ReadPreference.primary());
+        writes = cluster == null ? null : new CheckpointWrites(8, batch -> commit(cluster, batch));
     }
 
     public CompletionStage<Void> initialize() {
@@ -55,14 +78,12 @@ public final class MongoResumeStore implements ResumeStore.Reactive {
     }
 
     @Override public CompletionStage<Boolean> compareAndSetAsync(String key, long revision, long expires, byte[] bytes) {
-        var now = new Date();
-        var live = and(eq("_id", key), eq("revision", revision), gt("expires", now));
         if (bytes == null)
-            return Mono.from(sessions.deleteOne(live)).map(result -> result.getDeletedCount() == 1).toFuture();
+            return Mono.from(sessions.deleteOne(filter(key, revision, 0))).map(result -> result.getDeletedCount() == 1).toFuture();
         if (bytes.length > MAX_BYTES) return Mono.<Boolean>error(new IllegalArgumentException("PRS1 image too large")).toFuture();
-        var filter = revision == 0 ? and(eq("_id", key), lte("expires", now)) : live;
-        var changes = combine(set("revision", Math.incrementExact(revision)), set("expires", new Date(expires)),
-            set("size", bytes.length), set("parts", List.of(new Binary(bytes))));
+        if (writes != null && revision > 0) return writes.submit(key, revision, expires, bytes, false);
+        var filter = revision == 0 ? and(eq("_id", key), lte("expires", new Date())) : filter(key, revision, 0);
+        var changes = change(revision, expires, bytes, false);
         return Mono.from(sessions.updateOne(filter, changes, new UpdateOptions().upsert(revision == 0)))
             .map(result -> result.getMatchedCount() == 1 || result.getUpsertedId() != null)
             .onErrorResume(MongoWriteException.class, e -> revision == 0 && e.getCode() == 11000
@@ -70,10 +91,55 @@ public final class MongoResumeStore implements ResumeStore.Reactive {
     }
 
     @Override public CompletionStage<Boolean> appendAsync(String key, long revision, long expires, byte[] delta) {
-        var filter = and(eq("_id", key), eq("revision", revision), gt("expires", new Date()),
-            lte("size", MAX_BYTES - delta.length));
-        return Mono.from(sessions.updateOne(filter, combine(set("revision", Math.incrementExact(revision)),
-                set("expires", new Date(expires)), inc("size", delta.length), push("parts", new Binary(delta)))))
+        if (delta.length > MAX_BYTES) return CompletableFuture.completedFuture(false);
+        if (writes != null) return writes.submit(key, revision, expires, delta, true);
+        return Mono.from(sessions.updateOne(filter(key, revision, delta.length),
+                change(revision, expires, delta, true)))
             .map(result -> result.getMatchedCount() == 1).toFuture();
+    }
+
+    private static Bson filter(String key, long revision, int extra) {
+        var live = and(eq("_id", key), eq("revision", revision), gt("expires", new Date()));
+        return extra == 0 ? live : and(live, lte("size", MAX_BYTES - extra));
+    }
+
+    private static Bson change(long revision, long expires, byte[] bytes, boolean append) {
+        return combine(set("revision", Math.incrementExact(revision)), set("expires", new Date(expires)),
+            append ? inc("size", bytes.length) : set("size", bytes.length),
+            append ? push("parts", new Binary(bytes)) : set("parts", List.of(new Binary(bytes))));
+    }
+
+    private CompletionStage<IntPredicate> commit(MongoCluster cluster, List<CheckpointWrites.Update> batch) {
+        if (batch.size() == 1) {
+            var u = batch.getFirst();
+            return Mono.from(sessions.updateOne(filter(u.key(), u.revision(), u.append() ? u.bytes().length : 0),
+                    change(u.revision(), u.expires(), u.bytes(), u.append())))
+                .<IntPredicate>map(result -> i -> result.getMatchedCount() == 1).toFuture();
+        }
+        var models = new ArrayList<ClientNamespacedWriteModel>(batch.size());
+        for (var u : batch) {
+            var filter = filter(u.key(), u.revision(), u.append() ? u.bytes().length : 0);
+            var change = change(u.revision(), u.expires(), u.bytes(), u.append());
+            models.add(ClientNamespacedWriteModel.updateOne(sessions.getNamespace(), filter, change));
+        }
+        var options = ClientBulkWriteOptions.clientBulkWriteOptions().ordered(false).verboseResults(true);
+        return Mono.from(cluster.bulkWrite(models, options))
+            .map(result -> matches(result, null))
+            .onErrorResume(ClientBulkWriteException.class, error -> {
+                // Do not infer success for any key when the durable acknowledgement is uncertain.
+                if (error.getCause() != null || !error.getWriteConcernErrors().isEmpty() || error.getPartialResult().isEmpty())
+                    return Mono.error(error);
+                return Mono.just(matches(error.getPartialResult().get(), error));
+            }).toFuture();
+    }
+
+    private static IntPredicate matches(ClientBulkWriteResult result, ClientBulkWriteException error) {
+        var updates = result.getVerboseResults().orElseThrow().getUpdateResults();
+        return i -> {
+            if (error != null && error.getWriteErrors().containsKey(i)) throw error;
+            var update = updates.get(i);
+            if (update == null) throw new IllegalStateException("Missing MongoDB checkpoint result");
+            return update.getMatchedCount() == 1;
+        };
     }
 }

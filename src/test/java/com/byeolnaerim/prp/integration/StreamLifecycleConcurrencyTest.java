@@ -12,6 +12,10 @@ import com.byeolnaerim.prp.transport.ResumeStore;
 import com.byeolnaerim.prp.core.LivenessOptions;
 import com.byeolnaerim.prp.core.ProtocolLimits;
 import com.byeolnaerim.prp.core.PrpRuntime;
+import com.byeolnaerim.prp.profile.rpc.BinaryPayloadCodec;
+import com.byeolnaerim.prp.profile.rpc.RpcHandlers;
+import com.byeolnaerim.prp.profile.rpc.RpcPeer;
+import com.byeolnaerim.prp.profile.rpc.RpcProfile;
 import com.byeolnaerim.prp.transport.LaneRequirements;
 import com.byeolnaerim.prp.transport.MemoryTransport;
 import com.byeolnaerim.prp.transport.ReactiveTransport;
@@ -77,6 +81,56 @@ class StreamLifecycleConcurrencyTest {
             for (var pending : blocked) pending.get(3, TimeUnit.SECONDS).close();
             other.close();
         } finally { release.complete(false); }
+    }
+
+    @Test
+    void repeatedSlowCommitsPreserveRpcAndHeartbeatDeadlines() throws Exception {
+        var delay = CompletableFuture.delayedExecutor(400, TimeUnit.MILLISECONDS);
+        ResumeStore store = new ResumeStore() {
+            private long revision;
+            @Override public Snapshot load(String key, int max) { throw new AssertionError("unexpected resume"); }
+            @Override public boolean compareAndSet(String key, long rev, long expiry, byte[] image) {
+                throw new AssertionError("synchronous write");
+            }
+            @Override public CompletionStage<Boolean> compareAndSetAsync(String key, long rev, long expiry, byte[] payload) {
+                return CompletableFuture.supplyAsync(() -> {
+                    if (rev != revision) return false;
+                    revision++;
+                    return true;
+                }, delay);
+            }
+        };
+        var limits = ProtocolLimits.builder().maxFrameBytes(65536).maxAttributeBytes(8192).maxAttributeValueBytes(8192).build();
+        var heartbeat = new LivenessOptions(Duration.ofSeconds(2), Duration.ofSeconds(8));
+        var server = PrpRuntime.builder().limits(limits).liveness(heartbeat)
+            .extension(new RpcProfile(BinaryPayloadCodec.INSTANCE)
+                .register("echo", RpcHandlers.<byte[], byte[]>builder(byte[].class)
+                    .requestResponse((value, context) -> CompletableFuture.completedFuture(value)).build())).build();
+        var client = PrpRuntime.builder().limits(limits).liveness(heartbeat)
+            .extension(new RpcProfile(BinaryPayloadCodec.INSTANCE)).build();
+        var budget = new ResumableTransport.Limits(Duration.ofSeconds(30), Duration.ofSeconds(5), 512, 2 << 20, 65536);
+        try (var registry = new ResumableTransport.Registry(1, budget, store, org.mockito.Mockito.mock(StreamAcceptor.class))) {
+            var carrier = new ReactiveTransport() {
+                public String id() { return "delayed"; }
+                public CompletionStage<TransportConnection> connect() {
+                    var pair = MemoryTransport.pair();
+                    registry.accept(pair.right(), "test").thenAccept(next -> next.ifPresent(server::accept));
+                    return pair.left().connect();
+                }
+            };
+            var session = client.connect(new ResumableTransport(carrier, budget)).toCompletableFuture().get(8, TimeUnit.SECONDS);
+            var states = new LinkedBlockingQueue<SessionState>();
+            session.onStateChange(states::add);
+            var rpc = new RpcPeer(session);
+            for (int i = 0; i < 3; i++) {
+                byte[] payload = {(byte) i};
+                assertArrayEquals(payload, rpc.requestResponse("echo", payload, byte[].class)
+                    .toCompletableFuture().get(8, TimeUnit.SECONDS));
+            }
+            assertEquals(SessionState.READY, session.state());
+            assertTrue(states.isEmpty(), states::toString);
+            session.close().toCompletableFuture().get(8, TimeUnit.SECONDS);
+        }
     }
 
     @Test

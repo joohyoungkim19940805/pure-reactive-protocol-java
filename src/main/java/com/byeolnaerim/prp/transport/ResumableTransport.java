@@ -13,6 +13,7 @@ import com.byeolnaerim.prp.internal.BoundedPublisher;
 import java.nio.ByteBuffer;
 import java.security.SecureRandom;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.LinkedHashMap;
@@ -240,8 +241,8 @@ public final class ResumableTransport implements ReactiveTransport {
 
     private record Entry(byte[] bytes, CompletableFuture<Void> written, boolean probe) {}
 
-    // Serialize binding, ACK and delivery decisions. Only one read and one write per wire
-    // are in flight. No carrier I/O or user callbacks execute under the registry lock.
+    // Serialize binding, ACK and delivery decisions. A durable receiver can stage a bounded burst
+    // while a prior checkpoint is in flight. No carrier I/O or user callbacks execute under the registry lock.
     private static final class Link implements Recovery, TransportLane {
         private final Limits limits;
         private final byte[] token;
@@ -282,7 +283,7 @@ public final class ResumableTransport implements ReactiveTransport {
 
         private void execute(Runnable action, Runnable rejected) {
             synchronized (events) {
-                // Incoming transport demand is one. Bound concurrent sends while storage is slow.
+                // Bound concurrent sends and reads while storage is slow.
                 if (events.size() < limits.maxJournalFrames + 64L && !overloaded) {
                     events.addLast(new Event(action, rejected));
                     if (!dispatched) {
@@ -436,9 +437,9 @@ public final class ResumableTransport implements ReactiveTransport {
                     journalBytes += bytes.length;
                     journal.put(last, new Entry(bytes, frame == frames.getLast() ? result : new CompletableFuture<>(), probe));
                 }
-                // A probe queued behind a receipt will be committed by pump before transmission,
-                // or by lost before detachment. Neither its position nor its write is visible yet.
-                if (sending && lastWasAck && wire != null && last == cursor + 1 && journal.get(last).probe) return;
+                // A new item queued behind a receipt is committed by pump before transmission,
+                // or by lost before detachment. No position or write completion is visible yet.
+                if (sending && lastWasAck && wire != null && last - cursor == frames.size()) return;
                 if (checkpoint != null && (wire == null || sending || (ackPending && !lastWasAck) || cursor < highestSent))
                     save(this::pump);
                 else pump();
@@ -487,7 +488,19 @@ public final class ResumableTransport implements ReactiveTransport {
         }
 
         private void receive(Wire source, byte[] bytes) {
-            execute(() -> {
+            execute(new Delivery(source, bytes), () -> {});
+        }
+
+        private final class Delivery implements Runnable {
+            private final Wire source;
+            private final byte[] bytes;
+
+            Delivery(Wire source, byte[] bytes) {
+                this.source = source;
+                this.bytes = bytes;
+            }
+
+            @Override public void run() {
                 if (source != wire) return;
                 if (bytes.length > 4 && bytes[4] == ACK) {
                     // A receipt covering only PING/PONG prunes no application data. Fold it into
@@ -499,21 +512,39 @@ public final class ResumableTransport implements ReactiveTransport {
                         }, () -> {}), 5, TimeUnit.MILLISECONDS);
                     }
                     source.subscription.request(1);
-                } else {
-                    if (bytes.length <= 13 || bytes.length > limits.maxFrameBytes + 13 ||
-                        parse(bytes, DATA, bytes.length).getLong() != received + 1 || received == Long.MAX_VALUE)
+                    return;
+                }
+                // Merge only adjacent records already waiting on this attachment. Never
+                // cross a receipt, a rebind, an outbound write or another mailbox event.
+                var frames = new ArrayList<byte[]>(1);
+                boolean established = checkpoint != null && received > 0;
+                byte[] input = bytes;
+                while (true) {
+                    if (input.length <= 13 || input.length > limits.maxFrameBytes + 13 ||
+                        parse(input, DATA, input.length).getLong() != received + 1 || received == Long.MAX_VALUE)
                         throw new ProtocolViolationException("Invalid PRS1 delivery sequence.");
-                    byte[] raw = Arrays.copyOfRange(bytes, 13, bytes.length);
+                    byte[] raw = Arrays.copyOfRange(input, 13, input.length);
                     received++;
                     if (checkpoint != null) checkpoint.record(raw, false);
-                    save(() -> {
-                        if (!incoming.emit(raw)) throw new ConnectionLostException("PRS1 inbound queue exhausted.");
-                        ackPending = true;
-                        pump();
-                        source.subscription.request(1);
-                    });
+                    frames.add(raw);
+                    if (!established) break;
+                    synchronized (events) {
+                        Event next = events.peekFirst();
+                        if (next == null || !(next.action instanceof Delivery delivery) || delivery.source != source
+                                || delivery.bytes.length <= 13 || delivery.bytes[4] != DATA) break;
+                        events.removeFirst();
+                        input = delivery.bytes;
+                    }
                 }
-            }, () -> {});
+                save(() -> {
+                    for (byte[] raw : frames) {
+                        if (!incoming.emit(raw)) throw new ConnectionLostException("PRS1 inbound queue exhausted.");
+                    }
+                    ackPending = true;
+                    pump();
+                    source.subscription.request(frames.size());
+                });
+            }
         }
 
         private void lost(Wire previous) {
@@ -617,7 +648,11 @@ public final class ResumableTransport implements ReactiveTransport {
                 }
                 next.owner = this;
                 next.ended.thenRun(() -> execute(() -> lost(next), () -> {}));
-                next.subscription.request(1);
+                // Never enlarge the read window beyond eight records or the journal byte
+                // budget. Large-frame transports keep a single outstanding read.
+                int window = checkpoint == null ? 1 : Math.max(1, Math.min(8,
+                    Math.min(limits.maxJournalFrames, Math.min(512 * 1024, limits.maxJournalBytes) / (limits.maxFrameBytes + 13))));
+                next.subscription.request(window);
                 pump();
                 ready.run();
             });
