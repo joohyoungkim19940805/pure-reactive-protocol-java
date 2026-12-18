@@ -13,6 +13,7 @@ import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
 
 /** Optional Lettuce adapter for a durable Redis primary. The caller owns the connection. */
 public final class RedisResumeStore implements ResumeStore.Reactive {
@@ -150,6 +151,7 @@ public final class RedisResumeStore implements ResumeStore.Reactive {
             args[i * 5 + 3] = write.data;
             args[i * 5 + 4] = write.mode;
         }
+        long started = System.nanoTime();
         CompletionStage<List<byte[]>> sent;
         try {
             // NOSCRIPT guarantees no mutation ran. Never retry an ambiguous write failure.
@@ -170,7 +172,11 @@ public final class RedisResumeStore implements ResumeStore.Reactive {
             } catch (RuntimeException failure) {
                 batch.forEach(write -> write.result.completeExceptionally(failure));
             } finally {
-                drain();
+                // After a slow flush, let the resumed session loops submit dependent writes
+                // before taking the next batch. Otherwise they can miss an entire fsync.
+                if (System.nanoTime() - started >= TimeUnit.MILLISECONDS.toNanos(50))
+                    CompletableFuture.delayedExecutor(5, TimeUnit.MILLISECONDS).execute(this::drain);
+                else drain();
             }
         });
     }
