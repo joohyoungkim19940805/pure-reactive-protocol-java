@@ -24,6 +24,10 @@ Original source artifact
 https://repo.maven.apache.org/maven2/tech/kwik/kwik/0.12.5/kwik-0.12.5-sources.jar
 SHA-256 72dc5f7b4fcce4f8179b4437279ab075213a922f8462f323eaf076fde8ee5dc8
 
+On 2026-12-18 PRP contributors changed SenderImpl and RecoveryManager to
+check expired loss timers after earlier packet events on the connection loop.
+The actual probe runs off the shared I/O thread.
+
 In the PRP binary, META-INF/kwik/ contains the uncombined modified library
 (kwik-0.12.5-prp.jar), both license texts, this notice, relink.py and
 sources.zip. The latter includes the editable Kwik and PRP sources, Gradle

@@ -16,7 +16,7 @@
  * You should have received a copy of the GNU Lesser General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  */
-// Modified 2026-12-17 by PRP contributors. See third-party/kwik/NOTICE.
+// Modified 2026-12-17 and 2026-12-18 by PRP contributors. See third-party/kwik/NOTICE.
 package tech.kwik.core.recovery;
 
 import tech.kwik.core.cc.CongestionController;
@@ -113,6 +113,7 @@ public class RecoveryManager implements FrameReceivedListener<AckFrame>, Handsha
     private final Sender sender;
     private final Logger log;
     private final ConnectionTimers scheduler;
+    private final Executor inputQueue;
     private final ProbeType probeType;
     private final BiConsumer<Integer, Duration> probeTimeoutListener;
     private int receiverMaxAckDelay;
@@ -144,6 +145,13 @@ public class RecoveryManager implements FrameReceivedListener<AckFrame>, Handsha
     }
 
     public RecoveryManager(Clock clock, Role role, RttEstimator rttEstimater, CongestionController congestionController, Sender sender, BiConsumer<Integer, Duration> probeTimeoutListener, Logger logger) {
+        this(clock, role, rttEstimater, congestionController, sender, probeTimeoutListener, logger, Runnable::run);
+    }
+
+    public RecoveryManager(Clock clock, Role role, RttEstimator rttEstimater, CongestionController congestionController,
+                           Sender sender, BiConsumer<Integer, Duration> probeTimeoutListener, Logger logger,
+                           Executor inputQueue) {
+        this.inputQueue = inputQueue;
         this.clock = clock;
         this.role = role;
         this.rttEstimater = rttEstimater;
@@ -483,7 +491,11 @@ public class RecoveryManager implements FrameReceivedListener<AckFrame>, Handsha
                 long delay = Duration.between(clock.instant(), scheduledTime).toMillis();
                 // Delay can be 0 or negative, but that's no problem for ScheduledExecutorService: "Zero and negative delays are also allowed, and are treated as requests for immediate execution."
                 long generation = ++timerGeneration;
-                lossDetectionFuture = scheduler.schedule(() -> dispatchTimeout(generation), delay, TimeUnit.MILLISECONDS);
+                // Give packets already queued on this connection a chance to cancel the
+                // timer before starting a probe. Do not block the I/O loop on repeatSend.
+                lossDetectionFuture = scheduler.schedule(() -> inputQueue.execute(() -> {
+                    if (!hasBeenStopped && timerGeneration == generation) dispatchTimeout(generation);
+                }), delay, TimeUnit.MILLISECONDS);
             }
         }
         catch (RejectedExecutionException taskRejected) {

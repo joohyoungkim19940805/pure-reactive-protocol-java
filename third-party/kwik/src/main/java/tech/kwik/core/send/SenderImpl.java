@@ -16,7 +16,7 @@
  * You should have received a copy of the GNU Lesser General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  */
-// Modified 2026-12-17 by PRP contributors. See third-party/kwik/NOTICE.
+// Modified 2026-12-17 and 2026-12-18 by PRP contributors. See third-party/kwik/NOTICE.
 package tech.kwik.core.send;
 
 import tech.kwik.core.ack.GlobalAckGenerator;
@@ -143,8 +143,8 @@ public class SenderImpl implements Sender, CongestionControlEventListener {
 
         congestionController = new NewRenoCongestionController(log, this);
 
-        recoveryManager = new RecoveryManager(connection.getRole(), rttEstimater, congestionController, this,
-                connection::probeTimeoutOccurred, log);
+        recoveryManager = new RecoveryManager(clock, connection.getRole(), rttEstimater, congestionController, this,
+                connection::probeTimeoutOccurred, log, connection.ioLoop());
         connection.addHandshakeStateListener(recoveryManager);
         connection.addAckFrameReceivedListener(recoveryManager);
 
