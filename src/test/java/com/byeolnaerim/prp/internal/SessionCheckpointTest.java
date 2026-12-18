@@ -2,9 +2,15 @@ package com.byeolnaerim.prp.internal;
 
 import com.byeolnaerim.prp.transport.ResumableTransport.Limits;
 import com.byeolnaerim.prp.transport.ResumeStore;
+import com.byeolnaerim.prp.StreamAcceptor;
+import com.byeolnaerim.prp.transport.LaneRequirements;
+import com.byeolnaerim.prp.transport.MemoryTransport;
+import com.byeolnaerim.prp.transport.ResumableTransport;
+import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -38,6 +44,41 @@ class SessionCheckpointTest {
         checkpoint.record(new byte[]{1}, false);
         checkpoint.record(new byte[]{2}, true);
         return checkpoint;
+    }
+
+    @Test void interruptedRestoreDoesNotRetireThePreviousOwnersCheckpoint() throws Exception {
+        var reading = new CompletableFuture<ResumeStore.Snapshot>();
+        var release = new CompletableFuture<ResumeStore.Snapshot>();
+        Store store = new Store() {
+            @Override public CompletionStage<Snapshot> loadAsync(String key, int maxBytes) {
+                return super.loadAsync(key, maxBytes).thenCompose(s -> reading.complete(s)
+                    ? release : CompletableFuture.completedFuture(s));
+            }
+        };
+        seed(store, Limits.DEFAULT).saveAsync(0, 1, 1, 1, 1, n -> fail()).toCompletableFuture().get();
+        try (var registry = new ResumableTransport.Registry(1, Limits.DEFAULT, store,
+                org.mockito.Mockito.mock(StreamAcceptor.class))) {
+            var pair = MemoryTransport.pair();
+            var admission = registry.accept(pair.right(), "scope").toCompletableFuture();
+            var lane = pair.left().connect().thenCompose(c -> c.openLane(LaneRequirements.reliableOrdered(128)))
+                .toCompletableFuture().get(2, TimeUnit.SECONDS);
+            byte[] resume = ByteBuffer.allocate(53).putInt(0x50525331).put((byte) 3).put(new byte[32])
+                .putLong(1).putLong(1).array();
+            lane.write(resume).toCompletableFuture().get(2, TimeUnit.SECONDS);
+            var snapshot = reading.get(2, TimeUnit.SECONDS);
+            assertTrue(admission.cancel(false));
+            release.complete(snapshot);
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+            while (registry.size() != 0 && System.nanoTime() < deadline) Thread.sleep(5);
+            assertEquals(0, registry.size());
+            // The next attempt must still be able to load the original session.
+            var retry = MemoryTransport.pair();
+            var next = registry.accept(retry.right(), "scope");
+            retry.left().connect().thenCompose(c -> c.openLane(LaneRequirements.reliableOrdered(128)))
+                .thenCompose(l -> l.write(resume)).toCompletableFuture().get(2, TimeUnit.SECONDS);
+            assertTrue(next.toCompletableFuture().get(2, TimeUnit.SECONDS).isPresent());
+            assertEquals(snapshot.revision() + 1, store.image.revision());
+        }
     }
 
     @Test void deltaReplayPrunesAcknowledgedFramesAndRotatesBases() throws Exception {

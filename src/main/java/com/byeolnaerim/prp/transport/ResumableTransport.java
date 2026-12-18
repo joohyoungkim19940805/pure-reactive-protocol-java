@@ -134,6 +134,9 @@ public final class ResumableTransport implements ReactiveTransport {
                     capacity.release();
                 });
                 if (store != null) link.checkpoint = new SessionCheckpoint(store, limits, scope, token, rebind);
+                // Until activation the candidate must never retire the last durable image,
+                // even if its carrier times out while loading or fencing the old owner.
+                if (restore) link.restoring = wire;
                 if (sessions.putIfAbsent(key, link) != null) {
                     capacity.release();
 
@@ -387,7 +390,6 @@ public final class ResumableTransport implements ReactiveTransport {
                 if (next.released.get()) throw new ConnectionLostException();
                 // Fence the previous owner before any restored callback.
                 save(() -> {
-                    restoring = next;
                     expiry = TIMER.schedule(() -> execute(this::abandonRestore, () -> {}), limits.attemptTimeout.toMillis(), TimeUnit.MILLISECONDS);
                     incoming.emit(checkpoint.hello());
                     result.complete(null);
@@ -398,7 +400,6 @@ public final class ResumableTransport implements ReactiveTransport {
 
         private void abandonRestore() {
             if (restoring == null) return;
-            checkpoint = null;
             end(new ConnectionLostException("PRS1 restore interrupted."), "restore interrupted");
         }
 
@@ -409,7 +410,6 @@ public final class ResumableTransport implements ReactiveTransport {
                 next.write(header(OK, 16).putLong(epoch).putLong(received).array()).whenComplete((v, error) ->
                     execute(() -> {
                         if (error != null || next.released.get()) { abandonRestore(); return; }
-                        restoring = null;
                         activate(next, confirmed);
                     }, next::release));
             }, () -> {});
@@ -595,6 +595,7 @@ public final class ResumableTransport implements ReactiveTransport {
             acknowledge(ack);
             cursor = ack;
             next.abandon = () -> {};
+            restoring = null;
             wire = next;
             sending = ackPending = lastWasAck = false;
             if (expiry != null) {
@@ -651,7 +652,7 @@ public final class ResumableTransport implements ReactiveTransport {
             journal.clear();
             if (error == null) incoming.complete();
             else incoming.fail(error);
-            if (checkpoint != null) checkpoint.retireAsync();
+            if (checkpoint != null && restoring == null) checkpoint.retireAsync();
         }
     }
 }

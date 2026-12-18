@@ -231,7 +231,7 @@ public final class SessionCheckpoint {
 
     public CompletionStage<Boolean> ownsRevisionAsync() {
         if (revision <= 0) return CompletableFuture.completedFuture(false);
-        return store.loadAsync(key, limits.maxJournalBytes()).thenApply(s -> s != null && s.revision() == revision);
+        return store.ownsRevisionAsync(key, revision, limits.maxJournalBytes());
     }
 
     public CompletionStage<Void> retireAsync() {

@@ -16,6 +16,12 @@ public interface ResumeStore {
         return com.byeolnaerim.prp.internal.CheckpointIO.submit(() -> load(key, maxBytes));
     }
 
+    /** Check a live revision without fetching the image when the backend supports it.
+     * This is only a preflight. The subsequent write must still compare the revision. */
+    default java.util.concurrent.CompletionStage<Boolean> ownsRevisionAsync(String key, long revision, int maxBytes) {
+        return loadAsync(key, maxBytes).thenApply(s -> s != null && s.revision() == revision);
+    }
+
     /** Opt-in append contract. Load returns the base plus all subsequent deltas in order.
      * A successful replacement discards the previous chain. Same fencing as compareAndSet. */
     interface Incremental extends ResumeStore {

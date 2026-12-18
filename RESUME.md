@@ -59,6 +59,7 @@ Java also offers optional stores for acceptors on separate hosts. Add the releva
 | --- | --- | --- |
 | `MongoResumeStore` | `org.mongodb:mongodb-driver-reactivestreams` | Supply a dedicated `MongoCollection<Document>`. Initialization creates a TTL index. Use a journaled deployment and allow at most 15 MiB per checkpoint including changes. |
 | `PostgresResumeStore` | `org.postgresql:r2dbc-postgresql` and a pool such as `io.r2dbc:r2dbc-pool` | Supply an auto-commit `ConnectionFactory` with synchronous commits. Initialization creates `prp_sessions` and an expiry index in the current schema. Schedule `purgeExpired()` to reclaim expired rows. |
+| `RedisResumeStore` | `io.lettuce:lettuce-core` | Use a dedicated Redis 7+ primary with AOF, synchronous fsync and no eviction. Open the store asynchronously on a shared Lettuce connection. |
 
 ```java
 var store = new PostgresResumeStore(pool);
@@ -73,7 +74,23 @@ The registry uses asynchronous load and CAS. Legacy synchronous implementations 
 
 Stores implementing `ResumeStore.Incremental` atomically append ordered changes to a full image. Each change records current positions, changed or removed streams, and newly journaled frames. Restore applies cumulative receipts without replaying application callbacks. The writer starts a fresh base on transfer, after 32 deltas, or sooner to respect the byte budget. Other stores continue receiving full images.
 
+The three network stores check the live revision and size before a local reattachment without downloading the image. The following conditional write still enforces ownership. A cancelled restoration leaves the durable image available for a later attempt until expiry.
+
 For file upgrades, stop writers and back up the directory first. The new reader accepts full PRJ1 records. Negative on-disk revisions now mark append records and require the new reader. Do not mix these writers with older binaries. Rollback requires a compatible backup.
+
+### Redis
+
+Open a connection at application startup, then keep the connection and client alive through registry shutdown. Use UTF-8 keys and raw binary values.
+
+```java
+var connection = client.connect(RedisCodec.of(StringCodec.UTF8, ByteArrayCodec.INSTANCE));
+return RedisResumeStore.open(connection).thenApply(store ->
+    new ResumableTransport.Registry(4096, limits, store, recoveryAcceptor));
+```
+
+`open` checks `appendonly yes`, `appendfsync always`, `no-appendfsync-on-rewrite no` and `maxmemory-policy noeviction` with `CONFIG GET`. Keep those settings on the primary for the entire connection lifetime, including reconnects. The check runs only at startup. See [Redis persistence](https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/). The adapter does not wait for replicas. Promoting an asynchronous replica can lose acknowledged writes.
+
+Each `prp:resume:<digest>` string has an eight-byte revision followed by the base and changes. Lua compares the revision as bytes, updates the string and applies the absolute expiry in one script. Provision the database account for `CONFIG GET`, `EVALSHA`, `EVAL` and the script commands `STRLEN`, `GET`, `GETRANGE`, `SET`, `SETRANGE`, `APPEND`, `DEL` and `PEXPIREAT` on the dedicated prefix. Reserve memory for the journal and AOF rewrites. Never evict a live checkpoint to make room for a new session.
 
 ## TypeScript initiator
 

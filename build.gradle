@@ -93,6 +93,7 @@ dependencies {
     // Drivers are supplied only by applications using these optional stores.
     compileOnly 'org.mongodb:mongodb-driver-reactivestreams'
     compileOnly 'io.r2dbc:r2dbc-spi'
+    compileOnly 'io.lettuce:lettuce-core'
     compileOnly 'io.rsocket:rsocket-core'
     compileOnly 'io.netty:netty-buffer'
 

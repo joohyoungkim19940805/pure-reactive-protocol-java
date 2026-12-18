@@ -33,6 +33,12 @@ public final class MongoResumeStore implements ResumeStore.Reactive {
                 new IndexOptions().expireAfter(0L, TimeUnit.SECONDS))).then().toFuture();
     }
 
+    @Override public CompletionStage<Boolean> ownsRevisionAsync(String key, long revision, int maxBytes) {
+        return Mono.from(sessions.find(and(eq("_id", key), eq("revision", revision), gt("expires", new Date()),
+                lte("size", Math.min(maxBytes, MAX_BYTES)))).projection(new Document("_id", 1)).first())
+            .hasElement().toFuture();
+    }
+
     @Override public CompletionStage<Snapshot> loadAsync(String key, int maxBytes) {
         return Mono.from(sessions.find(and(eq("_id", key), gt("expires", new Date()),
             lte("size", Math.min(maxBytes, MAX_BYTES)))).first()).map(row -> {

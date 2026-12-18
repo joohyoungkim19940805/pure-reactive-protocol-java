@@ -37,6 +37,12 @@ public final class PostgresResumeStore implements ResumeStore.Reactive {
         return execute(c -> rows(c.createStatement("DELETE FROM prp_sessions WHERE expires<=" + NOW)));
     }
 
+    @Override public CompletionStage<Boolean> ownsRevisionAsync(String key, long revision, int maxBytes) {
+        return execute(c -> Flux.from(c.createStatement("SELECT 1 FROM prp_sessions" + LIVE +
+                " AND octet_length(image)<=$3").bind(0, key).bind(1, revision).bind(2, maxBytes).execute())
+            .concatMap(r -> r.map((row, meta) -> true)).singleOrEmpty().defaultIfEmpty(false));
+    }
+
     @Override public CompletionStage<Snapshot> loadAsync(String key, int maxBytes) {
         return execute(c -> Flux.from(c.createStatement("SELECT revision,image FROM prp_sessions WHERE id=$1 " +
                 "AND expires>" + NOW + " AND octet_length(image)<=$2").bind(0, key).bind(1, maxBytes).execute())
