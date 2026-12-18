@@ -49,7 +49,7 @@ public final class RedisResumeStore implements ResumeStore.Reactive {
         return results
         """;
     private static final byte[] EMPTY = new byte[0], APPEND = {'A'};
-    private static final int MAX_BATCH = 1024, BATCH_BYTES = 1 << 20;
+    private static final int MAX_BATCH = 4096, BATCH_BYTES = 4 << 20;
     private record Write(String key, byte[] expected, byte[] next, byte[] expiry, byte[] data, byte[] mode,
                          CompletableFuture<Boolean> result) {
         void complete(byte[] status) {
