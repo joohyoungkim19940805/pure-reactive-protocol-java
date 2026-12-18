@@ -96,6 +96,8 @@ Overlapping writes on one store share a Lua call. An idle store sends immediatel
 
 ## Liveness under load
 
+The Kwik listener requests a 4 MiB UDP receive buffer per server socket when the system default is smaller. The OS may cap this hint. Check the effective size in the listener's DEBUG log. Socket bursts and delayed reads can cause retransmissions even when host-wide UDP error counters remain flat.
+
 One unanswered reliable probe is enough during a continuous period of silence. New inbound traffic rearms probing. Timeout checks continue while a write is pending. The timeout and recovery window remain independent.
 
 ## TypeScript initiator

@@ -4,6 +4,7 @@ import com.byeolnaerim.prp.webtransport.WebTransportHandler;
 import com.byeolnaerim.prp.webtransport.WebTransportServer;
 import java.net.DatagramSocket;
 import java.net.InetSocketAddress;
+import java.net.SocketException;
 import java.security.KeyStore;
 import java.time.Duration;
 import java.util.Collection;
@@ -82,6 +83,16 @@ public final class KwikWebTransportServer implements WebTransportServer {
         try {
             createdSocket = new DatagramSocket(null);
             createdSocket.setReuseAddress(true);
+            // One UDP socket serves every QUIC session. Leave room for a burst
+            // of 3,000 initial-sized packets while the receiver is descheduled.
+            try {
+                int burstBytes = 4 * 1024 * 1024;
+                if (createdSocket.getReceiveBufferSize() < burstBytes) createdSocket.setReceiveBufferSize(burstBytes);
+                LOGGER.log(System.Logger.Level.DEBUG, "WebTransport UDP receive buffer: {0} bytes",
+                    createdSocket.getReceiveBufferSize());
+            } catch (SocketException unavailable) {
+                LOGGER.log(System.Logger.Level.WARNING, "Cannot tune WebTransport UDP receive buffer", unavailable);
+            }
             createdSocket.bind(new InetSocketAddress(host, configuredPort));
 
             createdExecutor = Executors.newVirtualThreadPerTaskExecutor();
