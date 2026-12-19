@@ -12,6 +12,7 @@ import javax.net.ssl.SSLSocketFactory;
 /** JDK TCP/TLS transport. PRP framing is delegated to {@link JdkByteStreamTransport}. */
 public final class JdkTcpTransport implements ReactiveTransport {
     private final JdkByteStreamTransport delegate;
+    private final String scope;
 
     public JdkTcpTransport(String host, int port) {
         this(host, port, Duration.ofSeconds(10), SocketFactory.getDefault(), false);
@@ -25,6 +26,7 @@ public final class JdkTcpTransport implements ReactiveTransport {
         if (host == null || host.isBlank()) throw new IllegalArgumentException("host must not be blank.");
         if (port <= 0 || port > 65535) throw new IllegalArgumentException("port must be 1..65535.");
         if (connectTimeout == null || connectTimeout.isNegative() || connectTimeout.isZero()) throw new IllegalArgumentException("connectTimeout must be positive.");
+        scope = (tls ? "tcp+tls:" : "tcp:") + host.toLowerCase(java.util.Locale.ROOT) + ":" + port;
         delegate = new JdkByteStreamTransport(tls ? "tcp+tls" : "tcp", tls ? List.of("tcp", "tls") : List.of("tcp"), () -> {
             Socket socket = socketFactory.createSocket();
             socket.connect(new InetSocketAddress(host, port), Math.toIntExact(Math.min(Integer.MAX_VALUE, connectTimeout.toMillis())));
@@ -46,6 +48,7 @@ public final class JdkTcpTransport implements ReactiveTransport {
         return JdkByteStreamTransport.from("tcp", endpoint(socket), "tcp", "accepted");
     }
 
+    @Override public Object reconnectScope() { return scope; }
     @Override public String id() { return delegate.id(); }
     @Override public java.util.concurrent.CompletionStage<TransportConnection> connect() { return delegate.connect(); }
 

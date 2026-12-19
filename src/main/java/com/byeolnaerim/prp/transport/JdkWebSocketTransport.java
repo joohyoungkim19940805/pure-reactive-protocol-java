@@ -26,6 +26,11 @@ public final class JdkWebSocketTransport implements ReactiveTransport {
         this.client = java.util.Objects.requireNonNull(client);
     }
 
+    @Override public Object reconnectScope() {
+        boolean secure = "wss".equalsIgnoreCase(uri.getScheme());
+        return (secure ? "wss:" : "ws:") + uri.getHost().toLowerCase(java.util.Locale.ROOT)
+                + ":" + (uri.getPort() < 0 ? (secure ? 443 : 80) : uri.getPort());
+    }
     @Override public String id() { return "websocket"; }
 
     @Override

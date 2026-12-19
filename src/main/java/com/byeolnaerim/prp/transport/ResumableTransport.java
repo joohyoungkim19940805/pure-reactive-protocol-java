@@ -41,6 +41,7 @@ public final class ResumableTransport implements ReactiveTransport {
     private static final byte START = 1, ACCEPT = 2, RESUME = 3, OK = 4, REJECT = 5, DATA = 6, ACK = 7, PROBE = 8, REPLY = 9;
     private static final ScheduledThreadPoolExecutor TIMER = new ScheduledThreadPoolExecutor(1,
         Thread.ofPlatform().daemon().name("prp-resume-timer").factory());
+    private static final ResumeDialQueue REDIALS = new ResumeDialQueue(TIMER);
     static { TIMER.setRemoveOnCancelPolicy(true); }
 
     public record Limits(Duration window, Duration attemptTimeout, int maxJournalFrames, int maxJournalBytes, int maxFrameBytes) {
@@ -306,7 +307,8 @@ public final class ResumableTransport implements ReactiveTransport {
         private long epoch, received, confirmed, highestSent, last, cursor;
         private int journalBytes;
         private boolean sending, ackPending, lastWasAck;
-        private ScheduledFuture<?> expiry, retry;
+        private ScheduledFuture<?> expiry;
+        private ResumeDialQueue.Ticket retry;
         private Consumer<Boolean> notify = ignored -> {};
 
         Link(Limits limits, byte[] token, ReactiveTransport dial, Runnable unregister) {
@@ -685,24 +687,32 @@ public final class ResumableTransport implements ReactiveTransport {
             if (dial != null) schedule(100);
         }
 
+        private record Attachment(Wire next, long ack) {}
+
         private void schedule(long delay) {
-            retry = TIMER.schedule(() -> execute(() -> {
+            long jitter = ThreadLocalRandom.current().nextLong(delay * 3 / 4, delay * 5 / 4);
+            retry = REDIALS.schedule(dial.reconnectScope(), jitter, ticket -> execute(() -> {
                 long attempt = ++epoch;
                 byte[] request = header(RESUME, 48).put(token).putLong(attempt).putLong(received).array();
                 handshake(dial, limits, next -> next.write(request).thenCompose(ignored -> next.first).thenApply(reply -> {
                     var input = parse(reply, OK, 21);
                     if (input.getLong() != attempt) throw new ProtocolViolationException("Stale PRS1 epoch.");
-                    bind(next, input.getLong());
-                    return next;
-                })).whenComplete((ignored, error) -> {
-                    if (error == null) return;
+                    return new Attachment(next, input.getLong());
+                })).whenComplete((attachment, error) -> {
+                    boolean rejected = error instanceof ProtocolViolationException
+                            || error != null && error.getCause() instanceof ProtocolViolationException;
+                    if (rejected) ticket.discard();
+                    else ticket.finish(error != null);
+                    if (error == null) {
+                        bind(attachment.next(), attachment.ack());
+                        return;
+                    }
                     execute(() -> {
-                        if (error instanceof ProtocolViolationException || error.getCause() instanceof ProtocolViolationException)
-                            end(error, "resume rejected");
+                        if (rejected) end(error, "resume rejected");
                         else schedule(Math.min(2000, delay * 2));
                     }, () -> {});
                 });
-            }, () -> {}), ThreadLocalRandom.current().nextLong(delay * 3 / 4, delay * 5 / 4), TimeUnit.MILLISECONDS);
+            }, ticket::discard));
         }
 
         private CompletionStage<Void> replace(Wire next, long attempt, long ack) {
@@ -808,7 +818,7 @@ public final class ResumableTransport implements ReactiveTransport {
             terminating = true;
             closed.complete(new TransportCloseEvent(null, reason));
             if (expiry != null) expiry.cancel(false);
-            if (retry != null) retry.cancel(false);
+            if (retry != null) retry.cancel();
             if (renewal != null) renewal.cancel(false);
             if (flushAck != null) flushAck.cancel(false);
             unregister.run();
