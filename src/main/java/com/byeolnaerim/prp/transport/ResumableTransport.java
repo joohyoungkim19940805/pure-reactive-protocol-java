@@ -225,9 +225,10 @@ public final class ResumableTransport implements ReactiveTransport {
         private volatile Flow.Subscription subscription;
         private volatile Link owner;
         private CompletionStage<Void> output;
-        private volatile long lastInbound;
-        private long nextProbe, outstanding;
-        private boolean interrupted, singleRead;
+        private volatile long lastInbound, writingSince;
+        private long lastConfirmed, nextProbe, outstanding;
+        private int window, credits;
+        private boolean interrupted;
 
         Wire(TransportConnection connection) { this.connection = connection; }
 
@@ -240,8 +241,9 @@ public final class ResumableTransport implements ReactiveTransport {
 
         private CompletionStage<Void> send(byte[] bytes) {
             if (released.get()) return CompletableFuture.failedFuture(new ConnectionLostException());
-            try { return lane.write(bytes); }
-            catch (Throwable error) { return CompletableFuture.failedFuture(error); }
+            writingSince = System.nanoTime();
+            try { return lane.write(bytes).whenComplete((ignored, error) -> writingSince = 0); }
+            catch (Throwable error) { writingSince = 0; return CompletableFuture.failedFuture(error); }
         }
         @Override public void onSubscribe(Flow.Subscription next) { subscription = next; next.request(1); }
         @Override public void onNext(byte[] bytes) {
@@ -292,7 +294,8 @@ public final class ResumableTransport implements ReactiveTransport {
         private final ArrayDeque<Event> events = new ArrayDeque<>();
         private boolean dispatched, suspended, terminating, overloaded;
         private Runnable rejectCurrent;
-        private final BoundedPublisher<byte[]> incoming = new BoundedPublisher<>(64);
+        private static final int INPUT_CAPACITY = 64;
+        private final BoundedPublisher<byte[]> incoming = new BoundedPublisher<>(INPUT_CAPACITY);
         private final CompletableFuture<TransportCloseEvent> closed = new CompletableFuture<>();
         private final AtomicBoolean claimed = new AtomicBoolean();
         private final Map<Long, Entry> journal = new LinkedHashMap<>();
@@ -389,10 +392,11 @@ public final class ResumableTransport implements ReactiveTransport {
         @Override public void enableProbes() {
             loop.execute(() -> {
                 probes = true;
-                if (wire != null) wire.lastInbound = System.nanoTime();
-                if (wire != null && wire.singleRead) {
-                    wire.singleRead = false;
-                    wire.subscription.request(1);
+                if (wire == null) return;
+                wire.lastInbound = wire.lastConfirmed = System.nanoTime();
+                if (checkpoint != null && wire.window == 1) {
+                    wire.window = 2;
+                    refill(wire, 0);
                 }
             });
         }
@@ -401,12 +405,18 @@ public final class ResumableTransport implements ReactiveTransport {
             loop.execute(() -> {
                 Wire current = wire;
                 if (!probes || current == null || current.owner != this || current.interrupted || current.released.get()) return;
-                long silent = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - current.lastInbound);
-                if (silent >= timeoutMillis) {
+                long now = System.nanoTime();
+                long inbound = TimeUnit.NANOSECONDS.toMillis(now - current.lastInbound);
+                long unconfirmed = TimeUnit.NANOSECONDS.toMillis(now - current.lastConfirmed);
+                long since = current.writingSince;
+                long writing = since == 0 ? 0 : TimeUnit.NANOSECONDS.toMillis(now - since);
+                // A continuously active reader can still have a dead return path.
+                long idle = Math.max(inbound, unconfirmed);
+                if (idle >= timeoutMillis || writing >= timeoutMillis) {
                     System.getLogger(ResumableTransport.class.getName()).log(System.Logger.Level.DEBUG,
-                        "PRS1 liveness timeout after {0} ms without inbound traffic", silent);
+                        "PRS1 liveness timeout: inbound={0} ms, unconfirmed={1} ms, writing={2} ms", inbound, unconfirmed, writing);
                     interruptCarrier(current);
-                } else if (silent >= intervalMillis && current.outstanding == 0) {
+                } else if (idle >= intervalMillis && current.outstanding == 0) {
                     if (++current.nextProbe == 0) current.nextProbe++;
                     current.outstanding = current.nextProbe;
                     sendControl(current, PROBE, current.outstanding);
@@ -429,6 +439,7 @@ public final class ResumableTransport implements ReactiveTransport {
             if (bytes[4] == PROBE) sendControl(source, REPLY, id);
             else {
                 source.outstanding = 0;
+                source.lastConfirmed = source.lastInbound;
                 source.subscription.request(1);
             }
         }
@@ -586,6 +597,19 @@ public final class ResumableTransport implements ReactiveTransport {
             execute(new Delivery(source, bytes), () -> {});
         }
 
+        // Reserve space for already requested DATA. At capacity, allow a single
+        // lookahead for ACK or probes. A DATA in that slot must wait uncommitted.
+        private void refill(Wire source, int completed) {
+            if (source.interrupted || source.released.get()) return;
+            source.credits -= completed;
+            int target = Math.min(source.window, Math.max(1, INPUT_CAPACITY - incoming.size()));
+            int request = target - source.credits;
+            if (request > 0) {
+                source.credits = target;
+                source.subscription.request(request);
+            }
+        }
+
         private final class Delivery implements Runnable {
             private final Wire source;
             private final byte[] bytes;
@@ -596,19 +620,22 @@ public final class ResumableTransport implements ReactiveTransport {
             }
 
             @Override public void run() {
-                if (source != wire) return;
+                if (source != wire || source.interrupted) return;
                 if (bytes.length > 4 && bytes[4] == ACK) {
                     // A receipt covering only PING/PONG prunes no application data. Fold it into
                     // the next write or lease renewal. Reattachment supplies the position again.
+                    long before = confirmed;
                     boolean flush = acknowledge(parse(bytes, ACK, 13).getLong());
+                    if (confirmed > before) source.lastConfirmed = System.nanoTime();
                     if (checkpoint != null && flush && flushAck == null) {
                         flushAck = TIMER.schedule(() -> execute(() -> {
                             if (flushAck != null) save(() -> {});
                         }, () -> {}), 5, TimeUnit.MILLISECONDS);
                     }
-                    source.subscription.request(1);
+                    refill(source, 1);
                     return;
                 }
+                if (incoming.size() == INPUT_CAPACITY && incoming.deferIfFull(() -> execute(this, () -> {}))) return;
                 // Merge only adjacent records already waiting on this attachment. Never
                 // cross a receipt, a rebind, an outbound write or another mailbox event.
                 var frames = new ArrayList<byte[]>(1);
@@ -637,7 +664,7 @@ public final class ResumableTransport implements ReactiveTransport {
                     }
                     ackPending = true;
                     pump();
-                    source.subscription.request(frames.size());
+                    refill(source, frames.size());
                 });
             }
         }
@@ -741,7 +768,7 @@ public final class ResumableTransport implements ReactiveTransport {
                         if (wire == next && checkpoint.renewalDue(delay)) save(() -> {});
                     }, () -> {}), delay, delay, TimeUnit.MILLISECONDS);
                 }
-                next.lastInbound = System.nanoTime();
+                next.lastInbound = next.lastConfirmed = System.nanoTime();
                 next.owner = this;
                 next.ended.thenRun(() -> loop.execute(() -> {
                     if (wire != next) return;
@@ -752,8 +779,8 @@ public final class ResumableTransport implements ReactiveTransport {
                 // through while the first application record waits for storage.
                 int window = checkpoint == null ? 1 : Math.max(1, Math.min(8,
                     Math.min(limits.maxJournalFrames, Math.min(512 * 1024, limits.maxJournalBytes) / (limits.maxFrameBytes + 13))));
-                next.singleRead = checkpoint != null && window == 1 && !probes;
-                next.subscription.request(checkpoint != null && window == 1 && probes ? 2 : window);
+                next.window = checkpoint != null && window == 1 && probes ? 2 : window;
+                refill(next, 0);
                 pump();
                 ready.run();
             });

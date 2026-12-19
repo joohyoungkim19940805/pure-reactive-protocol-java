@@ -17,6 +17,7 @@ public final class BoundedPublisher<T> implements Flow.Publisher<T>, AutoCloseab
     private boolean completed;
     private Throwable failure;
     private boolean draining;
+    private Runnable onSpace;
 
     public BoundedPublisher(int capacity) {
         this(capacity, ignored -> {}, () -> {});
@@ -74,6 +75,7 @@ public final class BoundedPublisher<T> implements Flow.Publisher<T>, AutoCloseab
                 synchronized (BoundedPublisher.this) {
                     if (cancelled) return;
                     cancelled = true;
+                    onSpace = null;
                     queue.clear();
                     BoundedPublisher.this.notifyAll();
                 }
@@ -107,6 +109,7 @@ public final class BoundedPublisher<T> implements Flow.Publisher<T>, AutoCloseab
         synchronized (this) {
             if (completed || failure != null || cancelled) return;
             completed = true;
+            onSpace = null;
             notifyAll();
         }
         drain();
@@ -116,10 +119,18 @@ public final class BoundedPublisher<T> implements Flow.Publisher<T>, AutoCloseab
         synchronized (this) {
             if (failure != null || cancelled) return;
             failure = Objects.requireNonNull(error);
+            onSpace = null;
             queue.clear();
             notifyAll();
         }
         drain();
+    }
+
+    /** Single producer only. A replacement producer supersedes the previous wakeup. */
+    public synchronized boolean deferIfFull(Runnable resume) {
+        if (completed || failure != null || cancelled || queue.size() < capacity) return false;
+        onSpace = resume;
+        return true;
     }
 
     public synchronized int size() { return queue.size(); }
@@ -137,6 +148,7 @@ public final class BoundedPublisher<T> implements Flow.Publisher<T>, AutoCloseab
             while (true) {
                 Flow.Subscriber<? super T> target;
                 T item = null;
+                Runnable resume = null;
                 Throwable error = null;
                 boolean finish = false;
                 synchronized (this) {
@@ -152,6 +164,8 @@ public final class BoundedPublisher<T> implements Flow.Publisher<T>, AutoCloseab
                         cancelled = true;
                     } else if (demand > 0 && !queue.isEmpty()) {
                         item = queue.removeFirst();
+                        resume = onSpace;
+                        onSpace = null;
                         notifyAll();
                         if (demand != Long.MAX_VALUE) demand -= 1;
                     } else if (completed && queue.isEmpty()) {
@@ -167,6 +181,7 @@ public final class BoundedPublisher<T> implements Flow.Publisher<T>, AutoCloseab
                 }
                 if (error != null) { target.onError(error); return; }
                 if (finish) { target.onComplete(); return; }
+                if (resume != null) resume.run();
                 target.onNext(item);
             }
         } finally {

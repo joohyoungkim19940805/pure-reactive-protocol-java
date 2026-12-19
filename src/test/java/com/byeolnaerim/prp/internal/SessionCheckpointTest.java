@@ -147,6 +147,56 @@ class SessionCheckpointTest {
         }
     }
 
+    @Test void fullDurableInputOnlyAcknowledgesAdmittedFramesAcrossReplacement() throws Exception {
+        var limits = new Limits(Limits.DEFAULT.window(), Limits.DEFAULT.attemptTimeout(), 128, 65536, 256);
+        try (var registry = new ResumableTransport.Registry(1, limits, new Store(), org.mockito.Mockito.mock(StreamAcceptor.class))) {
+            var pair = MemoryTransport.pair();
+            var admission = registry.accept(pair.right(), "scope").toCompletableFuture();
+            var wire = pair.left().connect().thenCompose(c -> c.openLane(LaneRequirements.reliableOrdered(269)))
+                .toCompletableFuture().get(2, TimeUnit.SECONDS);
+            var replies = collect(wire.incoming());
+            wire.write(new byte[]{80, 82, 83, 49, 1}).toCompletableFuture().get();
+            var server = (ResumableTransport.Probes) admission.get(2, TimeUnit.SECONDS).orElseThrow()
+                .connect().toCompletableFuture().get();
+            var token = Arrays.copyOfRange(replies.poll(2, TimeUnit.SECONDS), 5, 37);
+            var lane = server.openLane(LaneRequirements.reliableOrdered(256)).toCompletableFuture().get();
+            wire.write(record(1, new byte[]{1})).toCompletableFuture().get();
+            assertEquals(7, replies.poll(2, TimeUnit.SECONDS)[4]);
+            server.enableProbes();
+            server.checkpoint().configure(false, ProtocolLimits.DEFAULT, ProtocolLimits.DEFAULT);
+            lane.write(new byte[]{2}).toCompletableFuture().get(2, TimeUnit.SECONDS);
+            assertEquals(6, replies.poll(2, TimeUnit.SECONDS)[4]);
+            for (int i = 2; i <= 66; i++) {
+                var signal = new ProtocolFrame(FrameKind.SIGNAL, BigInteger.ZERO, BigInteger.valueOf(i),
+                    0, 0, List.of(), new byte[]{(byte) i});
+                wire.write(record(i, FrameCodec.encode(signal, ProtocolLimits.DEFAULT))).toCompletableFuture().get();
+            }
+            long received = 1;
+            while (received < 64) received = ByteBuffer.wrap(replies.poll(2, TimeUnit.SECONDS)).getLong(5);
+            assertEquals(64, received);
+            assertNull(replies.poll(100, TimeUnit.MILLISECONDS));
+
+            var other = MemoryTransport.pair();
+            var reattach = registry.accept(other.right(), "scope").toCompletableFuture();
+            var next = other.left().connect().thenCompose(c -> c.openLane(LaneRequirements.reliableOrdered(269)))
+                .toCompletableFuture().get(2, TimeUnit.SECONDS);
+            var responses = collect(next.incoming());
+            next.write(ByteBuffer.allocate(53).putInt(0x50525331).put((byte) 3).put(token).putLong(1).putLong(1).array())
+                .toCompletableFuture().get();
+            assertTrue(reattach.get(2, TimeUnit.SECONDS).isEmpty());
+            assertEquals(64, ByteBuffer.wrap(responses.poll(2, TimeUnit.SECONDS)).getLong(13));
+            var replay = new ProtocolFrame(FrameKind.SIGNAL, BigInteger.ZERO, BigInteger.valueOf(65),
+                0, 0, List.of(), new byte[]{99});
+            next.write(record(65, FrameCodec.encode(replay, ProtocolLimits.DEFAULT))).toCompletableFuture().get();
+            var input = collect(lane.incoming());
+            assertArrayEquals(new byte[]{1}, input.poll(2, TimeUnit.SECONDS));
+            for (int i = 2; i <= 65; i++)
+                assertEquals(i == 65 ? 99 : i, FrameCodec.decode(input.poll(2, TimeUnit.SECONDS), ProtocolLimits.DEFAULT).payload()[0]);
+            assertEquals(65, ByteBuffer.wrap(responses.poll(2, TimeUnit.SECONDS)).getLong(5));
+            assertTrue(input.isEmpty());
+        }
+    }
+
     private static byte[] record(long position, byte[] data) {
         return ByteBuffer.allocate(13 + data.length).putInt(0x50525331).put((byte) 6).putLong(position).put(data).array();
     }

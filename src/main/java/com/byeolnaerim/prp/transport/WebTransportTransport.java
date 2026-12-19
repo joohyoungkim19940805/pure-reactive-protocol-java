@@ -4,6 +4,7 @@ import com.byeolnaerim.prp.core.ProtocolLimits;
 import com.byeolnaerim.prp.error.ConnectionLostException;
 import com.byeolnaerim.prp.error.TransportUnavailableException;
 import com.byeolnaerim.prp.internal.BoundedPublisher;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
@@ -11,6 +12,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.Flow;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /** Native PRP over WebTransport: reliable PRP/1 stream plus an optional native best-effort datagram lane. */
 public final class WebTransportTransport implements ReactiveTransport {
@@ -127,29 +129,55 @@ public final class WebTransportTransport implements ReactiveTransport {
             reliableIncoming = queue;
 
             endpoint.incoming().subscribe(new Flow.Subscriber<>() {
-                @Override
-                public void onSubscribe(Flow.Subscription subscription) {
+                private final AtomicInteger work = new AtomicInteger();
+                private volatile ByteBuffer pending;
+                private volatile boolean complete;
+
+                @Override public void onSubscribe(Flow.Subscription subscription) {
                     if (reliableInputSubscription != null) { subscription.cancel(); return; }
                     reliableInputSubscription = subscription;
                     subscription.request(1);
                 }
-                @Override
-                public void onNext(byte[] chunk) {
+                @Override public void onNext(byte[] chunk) {
                     if (ended.get()) return;
-                    try {
-                        for (byte[] frame : decoder.push(Objects.requireNonNull(chunk))) {
-                            if (!queue.emit(frame)) throw new ConnectionLostException("PRP WebTransport incoming frame queue overflow.");
-                        }
-                        Flow.Subscription subscription = reliableInputSubscription;
-                        if (subscription != null && !ended.get()) subscription.request(1);
-                    } catch (Throwable error) {
-                        Flow.Subscription subscription = reliableInputSubscription;
-                        if (subscription != null) subscription.cancel();
-                        finish(null, error);
-                    }
+                    pending = ByteBuffer.wrap(chunk);
+                    drain();
                 }
                 @Override public void onError(Throwable error) { finish(null, error); }
-                @Override public void onComplete() { finish(new TransportCloseEvent(null, "remote-close"), null); }
+                @Override public void onComplete() {
+                    complete = true;
+                    drain();
+                }
+
+                // The subscriber can free space concurrently or inside emit().
+                // Retain only the current chunk and decode it incrementally.
+                private void drain() {
+                    if (work.getAndIncrement() != 0) return;
+                    int missed = 1;
+                    do {
+                        if (ended.get()) return;
+                        try {
+                            ByteBuffer chunk = pending;
+                            if (chunk != null) {
+                                while (chunk.hasRemaining() && !ended.get()) {
+                                    if (queue.deferIfFull(this::drain)) break;
+                                    byte[] frame = decoder.next(chunk);
+                                    if (frame != null && !queue.emit(frame))
+                                        throw new ConnectionLostException("WebTransport receiver closed.");
+                                }
+                                if (!chunk.hasRemaining()) {
+                                    pending = null;
+                                    if (!complete && !ended.get()) reliableInputSubscription.request(1);
+                                }
+                            }
+                            if (complete && pending == null) finish(new TransportCloseEvent(null, "remote-close"), null);
+                        } catch (Throwable error) {
+                            finish(null, error);
+                            return;
+                        }
+                        missed = work.addAndGet(-missed);
+                    } while (missed != 0);
+                }
             });
 
             return CompletableFuture.completedFuture(new TransportLane() {
@@ -289,12 +317,10 @@ public final class WebTransportTransport implements ReactiveTransport {
 
         private LengthDecoder(int maxFrameBytes) { this.maxFrameBytes = maxFrameBytes; }
 
-        private List<byte[]> push(byte[] chunk) {
-            List<byte[]> frames = new ArrayList<>();
-            int offset = 0;
-            while (offset < chunk.length) {
+        private byte[] next(ByteBuffer chunk) {
+            while (chunk.hasRemaining()) {
                 if (frame == null) {
-                    while (prefixBytes < 4 && offset < chunk.length) prefix[prefixBytes++] = chunk[offset++];
+                    while (prefixBytes < 4 && chunk.hasRemaining()) prefix[prefixBytes++] = chunk.get();
                     if (prefixBytes < 4) break;
                     long length = ((long) (prefix[0] & 0xff) << 24)
                         | ((long) (prefix[1] & 0xff) << 16)
@@ -307,17 +333,17 @@ public final class WebTransportTransport implements ReactiveTransport {
                     frame = new byte[(int) length];
                     frameBytes = 0;
                 }
-                int copy = Math.min(frame.length - frameBytes, chunk.length - offset);
-                System.arraycopy(chunk, offset, frame, frameBytes, copy);
+                int copy = Math.min(frame.length - frameBytes, chunk.remaining());
+                chunk.get(frame, frameBytes, copy);
                 frameBytes += copy;
-                offset += copy;
                 if (frameBytes == frame.length) {
-                    frames.add(frame);
+                    byte[] decoded = frame;
                     frame = null;
                     frameBytes = 0;
+                    return decoded;
                 }
             }
-            return frames;
+            return null;
         }
     }
 }
