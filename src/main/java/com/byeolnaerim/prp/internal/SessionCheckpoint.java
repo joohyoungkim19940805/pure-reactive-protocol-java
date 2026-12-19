@@ -235,6 +235,11 @@ public final class SessionCheckpoint {
         } catch (IOException error) { throw new UncheckedIOException(error); }
     }
 
+    /** A detached link can fence a new epoch in its mandatory conditional write. */
+    public boolean canFenceOnSave() {
+        return revision > 0 && welcome != null && !retiring;
+    }
+
     public CompletionStage<Boolean> ownsRevisionAsync() {
         if (revision <= 0) return CompletableFuture.completedFuture(false);
         return store.ownsRevisionAsync(key, revision, limits.maxJournalBytes());

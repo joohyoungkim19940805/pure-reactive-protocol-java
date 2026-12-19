@@ -147,6 +147,70 @@ class SessionCheckpointTest {
         }
     }
 
+    @Test void detachedEpochUsesOneConditionalWriteBeforeReplyAndRejectsStaleOwner() throws Exception {
+        for (boolean owned : List.of(true, false)) verifyDetachedFence(owned);
+    }
+
+    private void verifyDetachedFence(boolean owned) throws Exception {
+        var limits = new Limits(Limits.DEFAULT.window(), Limits.DEFAULT.attemptTimeout(), 128, 65536, 256);
+        var entered = new CompletableFuture<Void>();
+        var release = new CompletableFuture<Boolean>();
+        class FenceStore extends Store {
+            volatile boolean detached;
+            @Override public CompletionStage<Snapshot> loadAsync(String key, int maxBytes) {
+                throw new AssertionError("Redundant read during detached resume");
+            }
+            @Override public CompletionStage<Boolean> appendAsync(String key, long rev, long expires, byte[] delta) {
+                if (!detached) return super.appendAsync(key, rev, expires, delta);
+                entered.complete(null);
+                return release.thenCompose(ok -> ok ? super.appendAsync(key, rev, expires, delta)
+                    : CompletableFuture.completedFuture(false));
+            }
+        }
+        var store = new FenceStore();
+        try (var registry = new ResumableTransport.Registry(1, limits, store, org.mockito.Mockito.mock(StreamAcceptor.class))) {
+            var pair = MemoryTransport.pair();
+            var admission = registry.accept(pair.right(), "scope").toCompletableFuture();
+            var wire = pair.left().connect().thenCompose(c -> c.openLane(LaneRequirements.reliableOrdered(269)))
+                .toCompletableFuture().get(2, TimeUnit.SECONDS);
+            var replies = collect(wire.incoming());
+            wire.write(new byte[]{80, 82, 83, 49, 1}).toCompletableFuture().get();
+            var server = (ResumableTransport.Probes) admission.get(2, TimeUnit.SECONDS).orElseThrow()
+                .connect().toCompletableFuture().get();
+            var token = Arrays.copyOfRange(replies.poll(2, TimeUnit.SECONDS), 5, 37);
+            var lane = server.openLane(LaneRequirements.reliableOrdered(256)).toCompletableFuture().get();
+            wire.write(record(1, new byte[]{1})).toCompletableFuture().get();
+            assertEquals(7, replies.poll(2, TimeUnit.SECONDS)[4]);
+            server.enableProbes();
+            server.checkpoint().configure(false, ProtocolLimits.DEFAULT, ProtocolLimits.DEFAULT);
+            lane.write(new byte[]{2}).toCompletableFuture().get(2, TimeUnit.SECONDS);
+            assertEquals(6, replies.poll(2, TimeUnit.SECONDS)[4]);
+            var paused = new CompletableFuture<Void>();
+            server.listen(value -> { if (value) paused.complete(null); });
+            server.interrupt();
+            paused.get(2, TimeUnit.SECONDS);
+            store.detached = true;
+            var other = MemoryTransport.pair();
+            var reattach = registry.accept(other.right(), "scope").toCompletableFuture();
+            var next = other.left().connect().thenCompose(c -> c.openLane(LaneRequirements.reliableOrdered(269)))
+                .toCompletableFuture().get(2, TimeUnit.SECONDS);
+            var responses = collect(next.incoming());
+            next.write(ByteBuffer.allocate(53).putInt(0x50525331).put((byte) 3).put(token).putLong(1).putLong(1).array())
+                .toCompletableFuture().get();
+            entered.get(2, TimeUnit.SECONDS);
+            assertTrue(responses.isEmpty());
+            assertFalse(reattach.isDone());
+            release.complete(owned);
+            if (owned) {
+                assertTrue(reattach.get(2, TimeUnit.SECONDS).isEmpty());
+                assertEquals(4, responses.poll(2, TimeUnit.SECONDS)[4]);
+            } else {
+                assertThrows(java.util.concurrent.ExecutionException.class, () -> reattach.get(2, TimeUnit.SECONDS));
+                assertTrue(responses.isEmpty());
+            }
+        }
+    }
+
     @Test void fullDurableInputOnlyAcknowledgesAdmittedFramesAcrossReplacement() throws Exception {
         var limits = new Limits(Limits.DEFAULT.window(), Limits.DEFAULT.attemptTimeout(), 128, 65536, 256);
         try (var registry = new ResumableTransport.Registry(1, limits, new Store(), org.mockito.Mockito.mock(StreamAcceptor.class))) {

@@ -719,7 +719,11 @@ public final class ResumableTransport implements ReactiveTransport {
             CompletableFuture<Void> result = new CompletableFuture<>();
             Runnable reject = () -> result.completeExceptionally(new ConnectionLostException("Rejected PRS1 attachment."));
             execute(() -> {
-                if (checkpoint == null) attach(next, attempt, ack, result, reject);
+                // Keep the preflight for a live handoff, before releasing the previous carrier.
+                // A detached link already compares the unexpired revision when saving the epoch
+                // and cannot send OK until that write succeeds.
+                if (checkpoint == null || (wire == null && checkpoint.canFenceOnSave()))
+                    attach(next, attempt, ack, result, reject);
                 else after(checkpoint.ownsRevisionAsync(), owned -> {
                     if (owned) attach(next, attempt, ack, result, reject);
                     else {

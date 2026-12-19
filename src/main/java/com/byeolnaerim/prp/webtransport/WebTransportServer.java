@@ -1,6 +1,8 @@
 package com.byeolnaerim.prp.webtransport;
 
 import com.byeolnaerim.prp.webtransport.kwik.KwikWebTransportServer;
+import java.net.DatagramSocket;
+import java.net.SocketException;
 import java.security.KeyStore;
 import java.time.Duration;
 import java.util.Collection;
@@ -31,7 +33,17 @@ public interface WebTransportServer extends AutoCloseable {
     @Override
     void close();
 
+    @FunctionalInterface
+    interface DatagramSocketFactory {
+        DatagramSocket create() throws SocketException;
+    }
+
     interface Builder {
+        /** Supply a fresh unbound UDP socket on each start. The server binds and closes it. */
+        default Builder datagramSocketFactory(DatagramSocketFactory factory) {
+            throw new UnsupportedOperationException("Custom UDP sockets are unavailable.");
+        }
+
         Builder bind(String host, int port);
 
         /** Configures a private-key entry used for QUIC TLS. */

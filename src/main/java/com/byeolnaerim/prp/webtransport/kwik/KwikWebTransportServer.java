@@ -25,6 +25,7 @@ import tech.kwik.core.server.ServerConnector;
 public final class KwikWebTransportServer implements WebTransportServer {
     private static final System.Logger LOGGER = System.getLogger(KwikWebTransportServer.class.getName());
 
+    private final DatagramSocketFactory socketFactory;
     private final String host;
     private final int configuredPort;
     private final KeyStore keyStore;
@@ -49,6 +50,7 @@ public final class KwikWebTransportServer implements WebTransportServer {
     private volatile KwikWebTransportExtensionFactory extensionFactory;
 
     private KwikWebTransportServer(BuilderImpl builder) {
+        socketFactory = builder.socketFactory;
         host = builder.host;
         configuredPort = builder.port;
         boundPort = builder.port;
@@ -81,7 +83,7 @@ public final class KwikWebTransportServer implements WebTransportServer {
         KwikWebTransportExtensionFactory createdExtensionFactory = null;
         ServerConnector createdConnector = null;
         try {
-            createdSocket = new DatagramSocket(null);
+            createdSocket = socketFactory.create();
             createdSocket.setReuseAddress(true);
             // One UDP socket serves every QUIC session. Leave room for a burst
             // of 3,000 initial-sized packets while the receiver is descheduled.
@@ -216,6 +218,7 @@ public final class KwikWebTransportServer implements WebTransportServer {
     }
 
     public static final class BuilderImpl implements WebTransportServer.Builder {
+        private DatagramSocketFactory socketFactory = () -> new DatagramSocket(null);
         private String host = "0.0.0.0";
         private int port = 8443;
         private KeyStore keyStore;
@@ -231,6 +234,12 @@ public final class KwikWebTransportServer implements WebTransportServer {
         private int maxBidiPerSession = 8;
         private int maxUniPerSession = 8;
         private int maxBufferedStreams = 16;
+
+        @Override
+        public WebTransportServer.Builder datagramSocketFactory(DatagramSocketFactory factory) {
+            socketFactory = Objects.requireNonNull(factory, "factory");
+            return this;
+        }
 
         @Override
         public WebTransportServer.Builder bind(String host, int port) {
